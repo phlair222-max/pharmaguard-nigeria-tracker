@@ -17,6 +17,15 @@ import * as XLSX from "xlsx";
 import { UpgradePrompt } from "@/components/UpgradePrompt";
 import { toast } from "sonner";
 
+// STEP 31h: a product can be saved without an expiry date (products added
+// through the API before Step 31e, or a CSV import without that column). The
+// Expiry tab showed it with format(new Date("")), which throws "Invalid time
+// value". Because the tab's rows are built when the page opens (even while
+// another tab is showing), the WHOLE Reports page crashed ("Something went
+// wrong"). Its status also showed as "safe". Such products now show
+// "No expiry" and are listed last in the expiry lists, the Excel and the PDFs.
+const hasExpiry = (p: { expiry?: string | null }) => !!p.expiry && Number.isFinite(new Date(p.expiry).getTime());
+
 export default function Reports() {
   const sales = useStore((s) => s.sales);
   const products = useStore((s) => s.products);
@@ -57,8 +66,11 @@ export default function Reports() {
 
   const totals = inRange.reduce((a, s) => ({ rev: a.rev + s.total, profit: a.profit + (s.profit ?? 0), count: a.count + 1 }), { rev: 0, profit: 0, count: 0 });
 
-  const expiryRows = products.map((p) => ({ ...p, status: expiryStatus(p.expiry), days: daysUntil(p.expiry) }))
-    .sort((a, b) => a.days - b.days);
+  // STEP 31h: no expiry date -> status "no expiry", no day count, listed last
+  const expiryRows = products.map((p) => hasExpiry(p)
+      ? { ...p, status: expiryStatus(p.expiry) as string, days: daysUntil(p.expiry) as number | null }
+      : { ...p, status: "no expiry", days: null as number | null })
+    .sort((a, b) => (a.days === null ? 1 : 0) - (b.days === null ? 1 : 0) || (a.days ?? 0) - (b.days ?? 0));
 
   const canViewCost = products.some((p) => p.costPrice != null);
   const stockCostValue = products.reduce((a, p) => a + p.quantity * (p.costPrice ?? 0), 0);
@@ -130,7 +142,7 @@ export default function Reports() {
     autoTable(doc, {
       startY: y, styles: { fontSize: 7 }, headStyles: { fillColor: [200, 60, 60] },
       head: [["Drug", "Batch", "Expiry", "Days", "Status", "Qty"]],
-      body: expiryRows.slice(0, 50).map((p) => [p.name, p.batch, p.expiry, String(p.days), p.status, String(p.quantity)]),
+      body: expiryRows.slice(0, 50).map((p) => [p.name, p.batch, p.expiry || "No expiry", p.days === null ? "—" : String(p.days), p.status, String(p.quantity)]), // STEP 31h
     });
     y = (doc as any).lastAutoTable.finalY + 6;
 
@@ -371,12 +383,13 @@ export default function Reports() {
             <CardHeader className="flex flex-row items-center justify-between pb-3">
               <CardTitle className="text-base">Expiry report</CardTitle>
               <div className="flex gap-2">
+                {/* STEP 31h: "No expiry" / empty day count instead of a blank date and "NaN" */}
                 <Button size="sm" variant="outline" onClick={() => exportXLSX("Expiry", expiryRows.map((p) => ({
-                  Name: p.name, Batch: p.batch, Expiry: p.expiry, DaysLeft: p.days, Status: p.status, Quantity: p.quantity,
+                  Name: p.name, Batch: p.batch, Expiry: p.expiry || "No expiry", DaysLeft: p.days ?? "", Status: p.status, Quantity: p.quantity,
                 })))}><FileDown className="mr-1 h-4 w-4" />Excel</Button>
                 <Button size="sm" variant="outline" onClick={() => exportPDF("Expiry Report",
                   ["Name","Batch","Expiry","Days","Status","Qty"],
-                  expiryRows.map((p) => [p.name, p.batch, p.expiry, p.days, p.status, p.quantity])
+                  expiryRows.map((p) => [p.name, p.batch, p.expiry || "No expiry", p.days ?? "—", p.status, p.quantity])
                 )}><FileText className="mr-1 h-4 w-4" />PDF</Button>
               </div>
             </CardHeader>
@@ -392,11 +405,16 @@ export default function Reports() {
                       <TableRow key={p.id}>
                         <TableCell className="font-medium">{p.name}</TableCell>
                         <TableCell className="text-xs">{p.batch}</TableCell>
-                        <TableCell className="text-xs">{format(new Date(p.expiry), "dd MMM yyyy")} <span className="text-muted-foreground">({p.days < 0 ? `${-p.days}d ago` : `${p.days}d`})</span></TableCell>
+                        <TableCell className="text-xs">
+                          {/* STEP 31h: this line crashed the whole Reports page for a product with no expiry date */}
+                          {p.days !== null
+                            ? <>{format(new Date(p.expiry), "dd MMM yyyy")} <span className="text-muted-foreground">({p.days < 0 ? `${-p.days}d ago` : `${p.days}d`})</span></>
+                            : <span className="text-warning" title="No expiry date on file — edit the product in Inventory to add it">No expiry</span>}
+                        </TableCell>
                         <TableCell>
                           <Badge variant="outline" className={
                             p.status === "expired" || p.status === "critical" ? "border-destructive text-destructive" :
-                            p.status === "warning" ? "border-warning text-warning" :
+                            p.status === "warning" || p.status === "no expiry" ? "border-warning text-warning" : // STEP 31h
                             "border-success text-success"
                           }>{p.status}</Badge>
                         </TableCell>
