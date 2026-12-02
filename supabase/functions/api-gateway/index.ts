@@ -10,7 +10,8 @@
 //    a. Key validity: is this key active and unrevoked?
 //    b. Rate limit: has this key exceeded its per-minute request budget?
 //       (anti-abuse — protects infra, not tied to billing)
-//    c. Org gate: does this org have api_access_enabled = true?
+//    c. Org gate: is the pharmacy's account active (STEP 32b), and does
+//       this org have api_access_enabled = true?
 //    d. Tier gate: does this org's subscription tier have can_api_access?
 //       STEP 30e: and does the plan include the feature this route uses?
 //       (Poisons Register, Reports, Audit trail, Disposal report, sales
@@ -34,6 +35,17 @@
 // 6. STEP 30e: cost prices and profit are only returned to keys with the
 //    margins:read permission. Request bodies (they can contain a PIN) are
 //    never logged.
+// 7. STEP 31e: every product created through the API needs a batch number and
+//    an expiry date (checked by api_create_products); a batch or expiry can be
+//    changed but never emptied. The inventory routes now pass on the
+//    database's "warnings" (e.g. already_expired) to the client.
+// 8. STEP 32b: a pharmacy whose account is not active (organizations.status)
+//    cannot use the API at all — reading included, not only writing (the
+//    database functions already refused writes). A foreign-key error from the
+//    database is the client's mistake (an id that does not exist): 400 with a
+//    plain message, never a 500 that names tables. Sales and register
+//    warnings are now objects { code, message } like the product routes'
+//    (changed in the database, Step 32b; passed on unchanged here).
 // =====================================================================
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -82,6 +94,7 @@ const DB_ERROR_STATUS: Record<string, number> = {
   PGA44: 404,   // not found in this pharmacy
   PGA49: 409,   // an id was already used for something else
   "23505": 409, // an id is already in use
+  "23503": 400, // STEP 32b: an id in the request does not exist (e.g. neml_drug_id)
 };
 
 const CORS_HEADERS = {
@@ -138,7 +151,9 @@ function dbError(err: { code?: string; message?: string }, context: string) {
   if (status) {
     const message = err.code === "23505"
       ? "An id in this request is already in use — send new ids for new records"
-      : (err.message ?? "Request refused");
+      : err.code === "23503"   // STEP 32b: never pass on the database's table names
+        ? "An id in this request does not exist (for example a neml_drug_id that is not in the medicines catalogue)"
+        : (err.message ?? "Request refused");
     return json({ error: message }, status);
   }
   console.error(`[api-gateway] ${context} failed`, err.code, err.message);
@@ -279,7 +294,7 @@ Deno.serve(async (req) => {
     // ── 4. Resolve org ──────────────────────────────────────────────────
     const { data: orgRow, error: orgErr } = await admin
       .from("organizations")
-      .select("subscription_tier, api_access_enabled, api_monthly_quota")
+      .select("subscription_tier, api_access_enabled, api_monthly_quota, status")   // STEP 32b: status
       .eq("id", orgId)
       .maybeSingle();
 
@@ -288,6 +303,13 @@ Deno.serve(async (req) => {
     }
 
     // ── 4a. Org gate ────────────────────────────────────────────────────
+    // STEP 32b: only an active pharmacy may use the API (reads too) — the same
+    // rule the database functions apply to writes
+    if (orgRow.status !== "active") {
+      return json({
+        error: "This pharmacy's PharmaGuard account is not active, so the API cannot be used. Contact PharmaGuard NG support.",
+      }, 403);
+    }
     if (!orgRow.api_access_enabled) {
       return json({
         error: "API access has not been enabled for this organization. Contact PharmaGuard NG support.",
@@ -451,7 +473,8 @@ async function handleInventory(method: string, ctx: Ctx, url: URL, body: any) {
       p_key_id: ctx.keyId, p_products: [body], p_partial: false,
     });
     if (error) return dbError(error, "create product");
-    return json({ data: data.products?.[0] ?? null }, 201);
+    // STEP 31e: e.g. "already_expired" when the expiry date has already passed
+    return json({ data: data.products?.[0] ?? null, warnings: data.warnings ?? [] }, 201);
   }
 
   // STEP 30e: through api_update_product — "quantity_change" adds/removes stock
@@ -461,7 +484,11 @@ async function handleInventory(method: string, ctx: Ctx, url: URL, body: any) {
     if (!isPlainObject(body)) return json({ error: "The request body must be a JSON object" }, 400);
     const { data, error } = await admin.rpc("api_update_product", { p_key_id: ctx.keyId, p_body: body });
     if (error) return dbError(error, "update product");
-    return json({ data: data.product, meta: { quantity_before: data.quantity_before, quantity_after: data.quantity_after } });
+    return json({
+      data: data.product,
+      meta: { quantity_before: data.quantity_before, quantity_after: data.quantity_after },
+      warnings: data.warnings ?? [],   // STEP 31e
+    });
   }
 
   return json({ error: "Method not allowed" }, 405);
@@ -489,7 +516,8 @@ async function handleInventoryBulk(ctx: Ctx, body: any) {
   if (error) return dbError(error, "bulk create products");
 
   return json(
-    { data: { created: data.created, products: data.products }, skipped: data.skipped },
+    // STEP 31e: warnings (e.g. already_expired) next to the skipped rows
+    { data: { created: data.created, products: data.products }, skipped: data.skipped, warnings: data.warnings ?? [] },
     data.created === 0 ? 400 : 201,
   );
 }
