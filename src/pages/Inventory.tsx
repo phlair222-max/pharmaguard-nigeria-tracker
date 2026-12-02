@@ -63,6 +63,14 @@ const empty: Omit<Product, "id"> = {
   manufacturer: "", countryOfSource: "",
 };
 
+// STEP 31g: a product can reach the app without an expiry date (products added
+// through the API before Step 31e, or a CSV import without that column). The
+// table showed it with format(new Date("")), which throws "Invalid time value"
+// and took the whole page down ("Something went wrong") as soon as such a
+// product was on screen; its status also showed as "Safe". Such products now
+// show "No expiry" and can be found with the "Missing expiry date" filter.
+const hasExpiry = (p: { expiry?: string | null }) => !!p.expiry && Number.isFinite(new Date(p.expiry).getTime());
+
 // STEP 23a: expiry filters opened from the Dashboard alerts (and the dropdown).
 // "near" = expiring within 90 days (kept for older links).
 const EXPIRY_FILTERS = new Set(["expired", "exp30", "exp60", "exp90", "near"]);
@@ -237,13 +245,14 @@ export default function Inventory() {
         if (filter === "near" && !(d >= 0 && d <= 90)) return false;
       } else if (showArchived) { if (isActive) return false; }
       else { if (!isActive) return false; }
-      const t = expiryTier(p.expiry);
+      const t = hasExpiry(p) ? expiryTier(p.expiry) : "none"; // STEP 31g: no expiry is not "Safe"
       const sold30 = velocity.get(p.id) || 0;
       const speed = movementSpeed(sold30);
       if (filter === "low" && p.quantity > p.reorderLevel) return false;
       if (filter === "controlled" && !p.controlled) return false;
       // STEP 18: helps pharmacies fill in manufacturers on older products.
       if (filter === "nomanufacturer" && (p.manufacturer || "").trim()) return false;
+      if (filter === "noexpiry" && hasExpiry(p)) return false; // STEP 31g
       if (cat !== "all" && p.category !== cat) return false;
       if (supFilter !== "all" && p.supplierId !== supFilter && p.supplier !== supFilter) return false;
       if (expFilter !== "all" && t !== expFilter) return false;
@@ -520,6 +529,7 @@ export default function Inventory() {
                   <SelectItem value="near">Expiring within 90 days</SelectItem>
                   <SelectItem value="controlled">Controlled drugs</SelectItem>
                   <SelectItem value="nomanufacturer">Missing manufacturer</SelectItem>
+                  <SelectItem value="noexpiry">Missing expiry date</SelectItem>{/* STEP 31g */}
                 </SelectContent>
               </Select>
               <div className="h-6 w-px shrink-0 bg-border" />
@@ -617,12 +627,14 @@ export default function Inventory() {
                   <TableRow><TableCell colSpan={11} className="py-8 text-center text-sm text-muted-foreground">No products found</TableCell></TableRow>
                 )}
                 {pageList.map((p) => {
-                  const tier = expiryTier(p.expiry);
-                  const days = daysUntil(p.expiry);
+                  // STEP 31g: a product without an expiry date has no tier and no day count
+                  const known = hasExpiry(p);
+                  const tier = known ? expiryTier(p.expiry) : null;
+                  const days = known ? daysUntil(p.expiry) : 0;
                   const low = p.quantity <= p.reorderLevel;
                   const sold30 = velocity.get(p.id) || 0;
                   const speed = movementSpeed(sold30);
-                  const tierLabel = tier === "red" ? (days < 0 ? "Expired" : "Critical") : tier === "yellow" ? "Warning" : "Safe";
+                  const tierLabel = !tier ? "No expiry" : tier === "red" ? (days < 0 ? "Expired" : "Critical") : tier === "yellow" ? "Warning" : "Safe";
                   const shelfLoc = formatShelfLocation(p);
                   // FIX (controlled-drug location compliance nudge):
                   // controlled substances are the one product category where
@@ -679,12 +691,20 @@ export default function Inventory() {
                         )}
                       </TableCell>
                       <TableCell className="py-3.5 text-xs whitespace-nowrap">
-                        <div>{format(new Date(p.expiry), "dd MMM yyyy")}</div>
-                        <div className="text-[11px] text-muted-foreground">{days < 0 ? `${-days}d ago` : `${days}d left`}</div>
+                        {known ? (
+                          <>
+                            <div>{format(new Date(p.expiry), "dd MMM yyyy")}</div>
+                            <div className="text-[11px] text-muted-foreground">{days < 0 ? `${-days}d ago` : `${days}d left`}</div>
+                          </>
+                        ) : (
+                          /* STEP 31g: this line crashed the page for a product with no expiry date */
+                          <span className="text-warning" title="No expiry date on file — edit the product to add it">No expiry</span>
+                        )}
                       </TableCell>
                       <TableCell className="py-3.5">
-                        <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap", expiryBadgeClass(tier))}>
-                          <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", tier === "red" ? "bg-destructive" : tier === "yellow" ? "bg-warning" : "bg-success")} />
+                        <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap",
+                          tier ? expiryBadgeClass(tier) : "border-warning bg-warning/10 text-warning" /* STEP 31g */)}>
+                          <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", !tier ? "bg-warning" : tier === "red" ? "bg-destructive" : tier === "yellow" ? "bg-warning" : "bg-success")} />
                           {tierLabel}
                         </span>
                       </TableCell>
@@ -1107,7 +1127,7 @@ export default function Inventory() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete this product?</AlertDialogTitle>
             <AlertDialogDescription>
-              Delete <span className="font-semibold">{confirmDelete?.name}</span> (Batch {confirmDelete?.batch})?
+              Delete <span className="font-semibold">{confirmDelete?.name}</span> (Batch {confirmDelete?.batch || "—" /* STEP 31g */})?
               {" "}If it has no sales or dispense history it's removed permanently. If it does, it's archived instead —
               hidden from Inventory but kept for your records, since sales and Poisons Register entries can't
               reference a deleted product.
