@@ -83,6 +83,21 @@ const PDF_API_NOTE =
   'Entries marked "(own POS)" were sold at the pharmacy\'s own till and sent to PharmaGuard through the API: the date is the time of sale, ' +
   '"rec." is when PharmaGuard recorded the entry, and the Sale column shows that till\'s receipt number.';
 
+// STEP 31f: the register tables scroll inside their own box, so both
+// scrollbars are always on screen (before, the sideways scrollbar sat below
+// the last entry). Column headings stay at the top while scrolling down and
+// the Date column stays at the left while scrolling sideways. Short values
+// (dates, batch, references, amounts) stay on one line instead of breaking
+// into three or four. The PDF is not affected.
+const SCROLL_BOX =
+  "max-h-[65vh] overflow-auto rounded-b-lg [scrollbar-width:thin] [scrollbar-color:hsl(var(--muted-foreground)/0.5)_transparent]";
+const TH =
+  "sticky top-0 z-20 h-10 whitespace-nowrap bg-card px-3 text-[11px] font-semibold uppercase tracking-wide shadow-[inset_0_-1px_0_hsl(var(--border))]";
+const TD = "px-3 py-2.5 align-top";
+// Date column: stays at the left; same background as the row so text does not show through.
+const STICKY_TH = "left-0 z-30 shadow-[inset_-1px_-1px_0_hsl(var(--border))]";
+const STICKY_TD = "sticky left-0 z-10 bg-card group-hover:bg-muted shadow-[inset_-1px_0_0_hsl(var(--border))]";
+
 // STEP 19e: the PDF's built-in font has no Naira sign (it printed "¦"), which
 // also broke the column widths. The PDF prints "NGN 1,401.00" instead.
 const pdfNGN = (n: number) =>
@@ -279,81 +294,93 @@ export default function Poisons() {
 
       {/* STEP 31c: the statutory dispensing log (the register itself) comes first; stock on hand follows. */}
       <Card className="shadow-card">
-        <CardHeader className="pb-2"><CardTitle className="text-base">Statutory dispensing log ({dispenses.length}) <span className="text-xs font-normal text-muted-foreground">· times in Lagos time (WAT)</span></CardTitle></CardHeader>
+        <CardHeader className="pb-3"><CardTitle className="text-base">Statutory dispensing log ({dispenses.length}) <span className="text-xs font-normal text-muted-foreground">· times in Lagos time (WAT)</span></CardTitle></CardHeader>
         <CardContent className="p-0">
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader><TableRow>
-                <TableHead>Date</TableHead><TableHead>Drug</TableHead><TableHead>Batch</TableHead>
-                <TableHead className="text-right">Qty</TableHead><TableHead className="text-right">Amount</TableHead>
-                <TableHead>Patient</TableHead><TableHead>Prescriber</TableHead>
-                <TableHead>Rx Ref</TableHead><TableHead>Cashier</TableHead>
-                <TableHead>Sale</TableHead>
-                <TableHead>Authorized by</TableHead>
-                <TableHead>Status</TableHead>
-              </TableRow></TableHeader>
-              <TableBody>
-                {dispenses.length === 0 && <TableRow><TableCell colSpan={12} className="py-8 text-center text-sm text-muted-foreground">No controlled dispensings recorded yet</TableCell></TableRow>}
-                {dispenses.map((d) => (
-                  <TableRow key={d.id}>
-                    <TableCell className="text-xs">
-                      {/* STEP 31d: date of supply — the time of sale for entries sent from the pharmacy's own till. */}
-                      {lagosFormat(supplyTime(d), "dd MMM yyyy HH:mm") /* STEP 31b */}
-                      {hasSaleTime(d) && (
-                        <div className="text-muted-foreground" title="When PharmaGuard recorded this entry. The date above is the time of sale at the pharmacy's own till (sent through the API).">
-                          recorded {recordedText(d, "dd MMM yyyy HH:mm")}
-                        </div>
-                      )}
-                    </TableCell>
-                    <TableCell><Badge variant="outline" className="border-destructive text-destructive">{d.productName}</Badge></TableCell>
-                    <TableCell className="text-xs font-mono">{d.batch}</TableCell>
-                    <TableCell className="text-right font-medium">{d.quantity}</TableCell>
-                    <TableCell className="text-right">{NGN(d.amount)}</TableCell>
-                    <TableCell className="text-xs"><div className="font-medium">{d.patientName}</div><div className="text-muted-foreground">{d.patientPhone}</div></TableCell>
-                    <TableCell className="text-xs"><div>{d.prescriber}</div><div className="text-muted-foreground">{d.prescriberRegNo}</div></TableCell>
-                    <TableCell className="text-xs font-mono">{d.prescriptionRef}</TableCell>
-                    <TableCell className="text-xs">{d.cashier}</TableCell>
-                    <TableCell className="text-xs">
-                      {/* STEP 19d: the sale this entry belongs to (POS receipt number). */}
-                      {d.saleId
-                        ? <span className="font-mono">#{receiptNo(d.saleId)}</span>
-                        : d.externalSaleRef
-                        // STEP 31d: sold at the pharmacy's own till; its receipt number came through the API.
-                        ? <span title="Receipt number from the pharmacy's own till (sent through the API)"><span className="font-mono">{d.externalSaleRef}</span><div className="text-muted-foreground">own POS receipt</div></span>
-                        : <span className="text-muted-foreground" title="Recorded before register entries were linked to sales">Not linked</span>}
-                    </TableCell>
-                    <TableCell className="text-xs">
-                      {/* STEP 20e: the pharmacist who authorized the entry (PIN for Cashier sales). */}
-                      {d.authorizedByName
-                        ? d.authorizedByName
-                        : <span className="text-muted-foreground" title="Recorded before pharmacist authorization was stored">—</span>}
-                    </TableCell>
-                    <TableCell className="text-xs">
-                      {/* COMPLIANCE FIX: surfaces sync status on the register itself so a
-                          pharmacist can see at a glance whether an entry recorded while
-                          offline has actually reached the cloud yet — same visibility
-                          Sales History already has for pending sales. */}
-                      {d.syncStatus === "pending" && d.syncError
-                        ? <Badge variant="outline" className="border-destructive text-destructive" title={d.syncError}>Needs attention</Badge>
-                        : d.syncStatus === "pending"
-                        ? <Badge variant="outline" className="border-warning text-warning">Syncing…</Badge>
-                        : <Badge variant="outline" className="border-success text-success">Synced</Badge>}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+          {/* STEP 31f: own scroll box (see SCROLL_BOX); the extra wrapper div is no longer needed. */}
+          <Table containerClassName={SCROLL_BOX}>
+            <TableHeader><TableRow className="hover:bg-transparent">
+              <TableHead className={`${TH} ${STICKY_TH}`}>Date</TableHead>
+              <TableHead className={TH}>Drug</TableHead>
+              <TableHead className={TH}>Batch</TableHead>
+              <TableHead className={`${TH} text-right`}>Qty</TableHead>
+              <TableHead className={`${TH} text-right`}>Amount</TableHead>
+              <TableHead className={TH}>Patient</TableHead>
+              <TableHead className={TH}>Prescriber</TableHead>
+              <TableHead className={TH}>Rx Ref</TableHead>
+              <TableHead className={TH}>Cashier</TableHead>
+              <TableHead className={TH}>Sale</TableHead>
+              <TableHead className={TH}>Authorized by</TableHead>
+              <TableHead className={TH}>Status</TableHead>
+            </TableRow></TableHeader>
+            <TableBody>
+              {dispenses.length === 0 && <TableRow><TableCell colSpan={12} className="py-8 text-center text-sm text-muted-foreground">No controlled dispensings recorded yet</TableCell></TableRow>}
+              {dispenses.map((d) => (
+                <TableRow key={d.id} className="group hover:bg-muted">
+                  <TableCell className={`${TD} ${STICKY_TD} whitespace-nowrap text-xs`}>
+                    {/* STEP 31d: date of supply — the time of sale for entries sent from the pharmacy's own till. */}
+                    {/* STEP 31f: date and time on two lines (was "19 Nov / 2026 / 15:34"). */}
+                    {isValidDate(supplyTime(d)) ? (
+                      <>
+                        <div className="font-medium">{lagosFormat(supplyTime(d), "dd MMM yyyy")}</div>
+                        <div className="text-muted-foreground">{lagosFormat(supplyTime(d), "HH:mm")}</div>
+                      </>
+                    ) : "—"}
+                    {hasSaleTime(d) && (
+                      <div className="mt-0.5 text-[11px] text-muted-foreground" title="When PharmaGuard recorded this entry. The date above is the time of sale at the pharmacy's own till (sent through the API).">
+                        recorded {recordedText(d, "dd MMM yyyy HH:mm")}
+                      </div>
+                    )}
+                  </TableCell>
+                  {/* STEP 31f: plain red text instead of an oval around long names. */}
+                  <TableCell className={`${TD} text-sm font-medium text-destructive`}><div className="min-w-[11rem] max-w-[16rem]">{d.productName}</div></TableCell>
+                  <TableCell className={`${TD} whitespace-nowrap font-mono text-xs`}>{d.batch}</TableCell>
+                  <TableCell className={`${TD} whitespace-nowrap text-right font-medium`}>{d.quantity}</TableCell>
+                  <TableCell className={`${TD} whitespace-nowrap text-right`}>{NGN(d.amount)}</TableCell>
+                  <TableCell className={`${TD} text-xs`}><div className="min-w-[9rem] font-medium">{d.patientName}</div><div className="whitespace-nowrap text-muted-foreground">{d.patientPhone}</div></TableCell>
+                  <TableCell className={`${TD} text-xs`}><div className="min-w-[9rem]">{d.prescriber}</div><div className="whitespace-nowrap text-muted-foreground">{d.prescriberRegNo}</div></TableCell>
+                  <TableCell className={`${TD} whitespace-nowrap font-mono text-xs`}>{d.prescriptionRef}</TableCell>
+                  <TableCell className={`${TD} whitespace-nowrap text-xs`}>{d.cashier}</TableCell>
+                  <TableCell className={`${TD} whitespace-nowrap text-xs`}>
+                    {/* STEP 19d: the sale this entry belongs to (POS receipt number). */}
+                    {d.saleId
+                      ? <span className="font-mono">#{receiptNo(d.saleId)}</span>
+                      : d.externalSaleRef
+                      // STEP 31d: sold at the pharmacy's own till; its receipt number came through the API.
+                      ? <span title="Receipt number from the pharmacy's own till (sent through the API)"><span className="font-mono">{d.externalSaleRef}</span><div className="text-muted-foreground">own POS receipt</div></span>
+                      : <span className="text-muted-foreground" title="Recorded before register entries were linked to sales">Not linked</span>}
+                  </TableCell>
+                  <TableCell className={`${TD} whitespace-nowrap text-xs`}>
+                    {/* STEP 20e: the pharmacist who authorized the entry (PIN for Cashier sales). */}
+                    {d.authorizedByName
+                      ? d.authorizedByName
+                      : <span className="text-muted-foreground" title="Recorded before pharmacist authorization was stored">—</span>}
+                  </TableCell>
+                  <TableCell className={`${TD} whitespace-nowrap text-xs`}>
+                    {/* COMPLIANCE FIX: surfaces sync status on the register itself so a
+                        pharmacist can see at a glance whether an entry recorded while
+                        offline has actually reached the cloud yet — same visibility
+                        Sales History already has for pending sales. */}
+                    {d.syncStatus === "pending" && d.syncError
+                      ? <Badge variant="outline" className="border-destructive text-destructive" title={d.syncError}>Needs attention</Badge>
+                      : d.syncStatus === "pending"
+                      ? <Badge variant="outline" className="border-warning text-warning">Syncing…</Badge>
+                      : <Badge variant="outline" className="border-success text-success">Synced</Badge>}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         </CardContent>
       </Card>
 
       <Card className="shadow-card border-l-4 border-l-destructive">
-        <CardHeader className="pb-2"><CardTitle className="text-base">Controlled substances on hand — running balance</CardTitle></CardHeader>
+        <CardHeader className="pb-3"><CardTitle className="text-base">Controlled substances on hand — running balance ({onHand.length})</CardTitle></CardHeader>
         <CardContent className="p-0">
-          <Table>
-            <TableHeader><TableRow>
-              <TableHead>Drug</TableHead><TableHead>NAFDAC</TableHead><TableHead>Batch</TableHead>
-              <TableHead className="text-right">Balance</TableHead><TableHead>Reorder Lvl</TableHead><TableHead>Expiry</TableHead>
+          {/* STEP 31f: same scroll box and fixed headings as the log. */}
+          <Table containerClassName={SCROLL_BOX}>
+            <TableHeader><TableRow className="hover:bg-transparent">
+              <TableHead className={TH}>Drug</TableHead><TableHead className={TH}>NAFDAC</TableHead><TableHead className={TH}>Batch</TableHead>
+              <TableHead className={`${TH} text-right`}>Balance</TableHead><TableHead className={`${TH} text-right`}>Reorder Lvl</TableHead><TableHead className={TH}>Expiry</TableHead>
             </TableRow></TableHeader>
             <TableBody>
               {/* STEP 31d: archived products only while they hold stock (see onHand). */}
@@ -363,17 +390,19 @@ export default function Poisons() {
                 const low = bal <= p.reorderLevel;
                 return (
                   <TableRow key={p.id} className={low ? "bg-destructive/5" : ""}>
-                    <TableCell className="font-medium">
-                      {p.name} <span className="text-xs text-muted-foreground">{p.packSize}</span>
-                      {p.active === false && <span className="ml-1 text-xs text-muted-foreground">(archived)</span> /* STEP 31d */}
+                    <TableCell className={`${TD} font-medium`}>
+                      <div className="min-w-[12rem]">
+                        {p.name} <span className="text-xs text-muted-foreground">{p.packSize}</span>
+                        {p.active === false && <span className="ml-1 text-xs text-muted-foreground">(archived)</span> /* STEP 31d */}
+                      </div>
                     </TableCell>
-                    <TableCell className="text-xs">{p.nafdac}</TableCell>
-                    <TableCell className="text-xs">{p.batch}</TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className={`${TD} whitespace-nowrap text-xs`}>{p.nafdac}</TableCell>
+                    <TableCell className={`${TD} whitespace-nowrap font-mono text-xs`}>{p.batch}</TableCell>
+                    <TableCell className={`${TD} whitespace-nowrap text-right`}>
                       <span className={`font-bold ${low ? "text-destructive" : ""}`}>{bal}</span>
                     </TableCell>
-                    <TableCell className="text-xs">{p.reorderLevel}</TableCell>
-                    <TableCell className="text-xs">
+                    <TableCell className={`${TD} whitespace-nowrap text-right text-xs`}>{p.reorderLevel}</TableCell>
+                    <TableCell className={`${TD} whitespace-nowrap text-xs`}>
                       {/* STEP 31b: this line crashed the page for a product with no expiry date. */}
                       {isValidDate(p.expiry)
                         ? format(new Date(p.expiry), "dd MMM yyyy")
