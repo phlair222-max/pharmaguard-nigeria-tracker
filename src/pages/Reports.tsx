@@ -66,15 +66,23 @@ export default function Reports() {
 
   const totals = inRange.reduce((a, s) => ({ rev: a.rev + s.total, profit: a.profit + (s.profit ?? 0), count: a.count + 1 }), { rev: 0, profit: 0, count: 0 });
 
+  // STEP 31i: the same rules as the Dashboard and Inventory. Archived products
+  // are not stock: they are left out of the Stock tab, the stock values and the
+  // Inspection PDF's "Stock On Hand". Expiry lists show only stock above 0,
+  // archived products included (they still have to be disposed of) and labelled.
+  // Stock Movement shows an archived product only if it sold in the period.
+  const activeProducts = products.filter((p) => p.active !== false);
+  const archivedTag = (p: { active?: boolean }) => (p.active === false ? " (archived)" : "");
+
   // STEP 31h: no expiry date -> status "no expiry", no day count, listed last
-  const expiryRows = products.map((p) => hasExpiry(p)
+  const expiryRows = products.filter((p) => p.quantity > 0 /* STEP 31i */).map((p) => hasExpiry(p)
       ? { ...p, status: expiryStatus(p.expiry) as string, days: daysUntil(p.expiry) as number | null }
       : { ...p, status: "no expiry", days: null as number | null })
     .sort((a, b) => (a.days === null ? 1 : 0) - (b.days === null ? 1 : 0) || (a.days ?? 0) - (b.days ?? 0));
 
   const canViewCost = products.some((p) => p.costPrice != null);
-  const stockCostValue = products.reduce((a, p) => a + p.quantity * (p.costPrice ?? 0), 0);
-  const stockSellValue = products.reduce((a, p) => a + p.quantity * p.sellingPrice, 0);
+  const stockCostValue = activeProducts.reduce((a, p) => a + p.quantity * (p.costPrice ?? 0), 0); // STEP 31i
+  const stockSellValue = activeProducts.reduce((a, p) => a + p.quantity * p.sellingPrice, 0);    // STEP 31i
 
   const profitMap = new Map<string, { name: string; units: number; revenue: number; profit: number }>();
   for (const s of inRange) {
@@ -95,9 +103,11 @@ export default function Reports() {
       movementMap.set(it.productId, cur);
     }
   }
-  const movementRows = products.map((p) => {
+  const movementRows = products
+    .filter((p) => p.active !== false || (movementMap.get(p.id)?.sold || 0) > 0) // STEP 31i
+    .map((p) => {
     const m = movementMap.get(p.id);
-    return { id: p.id, name: p.name, batch: p.batch, opening: p.quantity + (m?.sold || 0), sold: m?.sold || 0, closing: p.quantity, revenue: m?.revenue || 0 };
+    return { id: p.id, name: p.name + archivedTag(p) /* STEP 31i */, batch: p.batch, opening: p.quantity + (m?.sold || 0), sold: m?.sold || 0, closing: p.quantity, revenue: m?.revenue || 0 };
   }).sort((a, b) => b.sold - a.sold);
 
   const inspectionReadyPdf = () => {
@@ -133,7 +143,7 @@ export default function Reports() {
     autoTable(doc, {
       startY: y, styles: { fontSize: 7 }, headStyles: { fillColor: [22, 160, 110] },
       head: [["Drug", "NAFDAC", "Batch", "Expiry", "Qty", "Value (cost)"]],
-      body: products.map((p) => [p.name, p.nafdac, p.batch, p.expiry, p.quantity, p.costPrice != null ? NGN(p.quantity * p.costPrice) : "—"]),
+      body: activeProducts.map((p) => [p.name, p.nafdac, p.batch, p.expiry, p.quantity, p.costPrice != null ? NGN(p.quantity * p.costPrice) : "—"]), // STEP 31i
     });
     y = (doc as any).lastAutoTable.finalY + 6;
 
@@ -142,7 +152,7 @@ export default function Reports() {
     autoTable(doc, {
       startY: y, styles: { fontSize: 7 }, headStyles: { fillColor: [200, 60, 60] },
       head: [["Drug", "Batch", "Expiry", "Days", "Status", "Qty"]],
-      body: expiryRows.slice(0, 50).map((p) => [p.name, p.batch, p.expiry || "No expiry", p.days === null ? "—" : String(p.days), p.status, String(p.quantity)]), // STEP 31h
+      body: expiryRows.slice(0, 50).map((p) => [p.name + archivedTag(p) /* STEP 31i */, p.batch, p.expiry || "No expiry", p.days === null ? "—" : String(p.days), p.status, String(p.quantity)]), // STEP 31h
     });
     y = (doc as any).lastAutoTable.finalY + 6;
 
@@ -342,15 +352,15 @@ export default function Reports() {
           </div>
           <Card className="shadow-card">
             <CardHeader className="flex flex-row items-center justify-between pb-3">
-              <CardTitle className="text-base">Stock report</CardTitle>
+              <CardTitle className="text-base">Stock report <span className="text-xs font-normal text-muted-foreground">· archived products not included (as on the Dashboard)</span></CardTitle>
               <div className="flex gap-2">
-                <Button size="sm" variant="outline" onClick={() => exportXLSX("Stock", products.map((p) => ({
+                <Button size="sm" variant="outline" onClick={() => exportXLSX("Stock", activeProducts.map((p) => ({ // STEP 31i
                   Name: p.name, Generic: p.generic, NAFDAC: p.nafdac, Batch: p.batch, Expiry: p.expiry,
                   Quantity: p.quantity, ...(showMargins ? { Cost: p.costPrice, Value: p.quantity * (p.costPrice ?? 0) } : {}), Price: p.sellingPrice, Supplier: p.supplier,
                 })))}><FileDown className="mr-1 h-4 w-4" />Excel</Button>
                 <Button size="sm" variant="outline" onClick={() => exportPDF("Stock Report",
                   ["Name","NAFDAC","Batch","Expiry","Qty", ...(showMargins ? ["Cost"] : []),"Price"],
-                  products.map((p) => [p.name, p.nafdac, p.batch, p.expiry, p.quantity, ...(showMargins ? [p.costPrice] : []), p.sellingPrice])
+                  activeProducts.map((p) => [p.name, p.nafdac, p.batch, p.expiry, p.quantity, ...(showMargins ? [p.costPrice] : []), p.sellingPrice]) // STEP 31i
                 )}><FileText className="mr-1 h-4 w-4" />PDF</Button>
               </div>
             </CardHeader>
@@ -362,7 +372,7 @@ export default function Reports() {
                     {showMargins && <TableHead className="text-right">Value</TableHead>}<TableHead>Supplier</TableHead>
                   </TableRow></TableHeader>
                   <TableBody>
-                    {products.map((p) => (
+                    {activeProducts.map((p) => ( // STEP 31i: archived products are not stock
                       <TableRow key={p.id}>
                         <TableCell><div className="font-medium">{p.name}</div><div className="text-xs text-muted-foreground">{p.generic}</div></TableCell>
                         <TableCell className="text-xs">{p.nafdac}</TableCell>
@@ -381,15 +391,15 @@ export default function Reports() {
         <TabsContent value="expiry">
           <Card className="shadow-card">
             <CardHeader className="flex flex-row items-center justify-between pb-3">
-              <CardTitle className="text-base">Expiry report</CardTitle>
+              <CardTitle className="text-base">Expiry report <span className="text-xs font-normal text-muted-foreground">· stock above 0 only; archived products included and labelled (as on the Dashboard)</span></CardTitle>
               <div className="flex gap-2">
                 {/* STEP 31h: "No expiry" / empty day count instead of a blank date and "NaN" */}
                 <Button size="sm" variant="outline" onClick={() => exportXLSX("Expiry", expiryRows.map((p) => ({
-                  Name: p.name, Batch: p.batch, Expiry: p.expiry || "No expiry", DaysLeft: p.days ?? "", Status: p.status, Quantity: p.quantity,
+                  Name: p.name + archivedTag(p) /* STEP 31i */, Batch: p.batch, Expiry: p.expiry || "No expiry", DaysLeft: p.days ?? "", Status: p.status, Quantity: p.quantity,
                 })))}><FileDown className="mr-1 h-4 w-4" />Excel</Button>
                 <Button size="sm" variant="outline" onClick={() => exportPDF("Expiry Report",
                   ["Name","Batch","Expiry","Days","Status","Qty"],
-                  expiryRows.map((p) => [p.name, p.batch, p.expiry || "No expiry", p.days ?? "—", p.status, p.quantity])
+                  expiryRows.map((p) => [p.name + archivedTag(p) /* STEP 31i */, p.batch, p.expiry || "No expiry", p.days ?? "—", p.status, p.quantity])
                 )}><FileText className="mr-1 h-4 w-4" />PDF</Button>
               </div>
             </CardHeader>
@@ -401,9 +411,13 @@ export default function Reports() {
                     <TableHead>Status</TableHead><TableHead className="text-right">Qty</TableHead>
                   </TableRow></TableHeader>
                   <TableBody>
+                    {expiryRows.length === 0 && <TableRow><TableCell colSpan={5} className="py-8 text-center text-sm text-muted-foreground">No products in stock</TableCell></TableRow>}
                     {expiryRows.map((p) => (
                       <TableRow key={p.id}>
-                        <TableCell className="font-medium">{p.name}</TableCell>
+                        <TableCell className="font-medium">
+                          {p.name}
+                          {p.active === false && <span className="ml-1 text-xs font-normal text-muted-foreground">(archived)</span> /* STEP 31i */}
+                        </TableCell>
                         <TableCell className="text-xs">{p.batch}</TableCell>
                         <TableCell className="text-xs">
                           {/* STEP 31h: this line crashed the whole Reports page for a product with no expiry date */}
