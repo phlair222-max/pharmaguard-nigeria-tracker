@@ -8,7 +8,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { store, useStore, usePlan } from "@/lib/store";
+import { store, useStore, usePlan, GRACE_PERIOD_DAYS } from "@/lib/store"; // STEP 35c: one grace-period length
 import { toast } from "sonner";
 import { Building2, Upload, ImageIcon, User, Shield, FileCheck2, KeyRound, LogOut, CheckCircle2, XCircle, Eye, EyeOff, Users, Mail, Trash2, ToggleLeft, ToggleRight, CreditCard, AlertTriangle, Zap, Check } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
@@ -495,7 +495,6 @@ function usePaystack() {
   }, []);
 }
 
-const GRACE_PERIOD_DAYS = 3;
 const TIER_LABEL: Record<string, string> = { free: "Free", basic: "Basic", pro: "Pro" };
 const UPGRADE_ORDER = ["free", "basic", "pro"];
 
@@ -507,9 +506,14 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   const plan = usePlan();
   const organizationId = user?.organizationId ?? "";
   const currentTier = plan.tier;
+  // STEP 35c: the plan the pharmacy is SUBSCRIBED to (as the server has it).
+  // The grace-period banner and "Retry payment" use it, so they never ask to
+  // pay for "Free" even if the app has already fallen back to Free features.
+  const paidTier = user?.subscriptionTier ?? "free";
   const [plans, setPlans] = useState<PlanRow[]>([]);
   const [loadingPlans, setLoadingPlans] = useState(true);
   const [upgradingTier, setUpgradingTier] = useState<string | null>(null);
+  const [payingNewCard, setPayingNewCard] = useState(false); // STEP 35c
 
   usePaystack();
 
@@ -521,6 +525,8 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   }, []);
 
   const openPaystackCheckout = (checkout: { amount: number; metadata: any }, targetTier: string) => {
+    // STEP 35c: paying again for the plan you are on (grace period) is a renewal, not an upgrade
+    const isRenewal = targetTier === paidTier;
     const PaystackPop = (window as any).PaystackPop;
     if (!PaystackPop) { toast.error("Payment system not ready — refresh and try again"); return; }
     const handler = PaystackPop.setup({
@@ -529,7 +535,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
       amount: checkout.amount,
       metadata: checkout.metadata,
       callback: (response: any) => {
-        toast.info("Payment received — confirming your upgrade…");
+        toast.info(isRenewal ? "Payment received — confirming…" : "Payment received — confirming your upgrade…"); // STEP 35c
         (async () => {
           try {
             const { data: { session } } = await supabase.auth.getSession();
@@ -548,7 +554,9 @@ function BillingTab({ organizationName }: { organizationName: string }) {
             );
             const result = await res.json();
             if (result.success) {
-              toast.success(`You're now on the ${TIER_LABEL[result.tier] ?? result.tier} plan!`);
+              toast.success(isRenewal
+                ? `Payment received — your ${TIER_LABEL[result.tier] ?? result.tier} plan is renewed.` // STEP 35c
+                : `You're now on the ${TIER_LABEL[result.tier] ?? result.tier} plan!`);
               void store.hydrateFromSupabase();
             } else {
               toast.error(result.error || "Payment succeeded but activation failed — contact support with reference " + response.reference);
@@ -557,23 +565,32 @@ function BillingTab({ organizationName }: { organizationName: string }) {
             toast.error("Payment succeeded but confirmation failed — reference " + response.reference + ". Refresh and check status.");
           } finally {
             setUpgradingTier(null);
+            setPayingNewCard(false); // STEP 35c
           }
         })();
       },
       onClose: () => {
-        toast.info("Upgrade cancelled — you're still on your current plan.");
+        toast.info(isRenewal
+          ? "Payment cancelled — this month is still unpaid." // STEP 35c
+          : "Upgrade cancelled — you're still on your current plan.");
         setUpgradingTier(null);
+        setPayingNewCard(false); // STEP 35c
       },
     });
     handler.openIframe();
   };
 
-  const upgradeTo = async (targetTier: string) => {
+  // STEP 35c: { useNewCard: true } = pay with another card (Paystack popup)
+  // even when a card is saved; the new card is then saved for renewals.
+  const upgradeTo = async (targetTier: string, opts?: { useNewCard?: boolean }) => {
     if (!organizationId) { toast.error("Still loading — please wait a moment"); return; }
+    const useNewCard = opts?.useNewCard === true;
     setUpgradingTier(targetTier);
+    setPayingNewCard(useNewCard);
+    const stopWaiting = () => { setUpgradingTier(null); setPayingNewCard(false); };
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session) { toast.error("Not logged in"); setUpgradingTier(null); return; }
+      if (!session) { toast.error("Not logged in"); stopWaiting(); return; }
       const res = await fetch(
         `https://wdolhvtpqrmfpbwlpbri.supabase.co/functions/v1/create-plan-upgrade`,
         {
@@ -587,28 +604,33 @@ function BillingTab({ organizationName }: { organizationName: string }) {
             org_id: organizationId,
             target_tier: targetTier,
             owner_user_id: session.user.id,
+            ...(useNewCard ? { use_new_card: true } : {}), // STEP 35c
           }),
         }
       );
       const result = await res.json();
+      const isRenewal = targetTier === paidTier; // STEP 35c
       if (result.status === "activated") {
-        toast.success(`You're now on the ${TIER_LABEL[targetTier] ?? targetTier} plan!`);
+        toast.success(isRenewal
+          ? `Payment received — your ${TIER_LABEL[targetTier] ?? targetTier} plan is renewed.`
+          : `You're now on the ${TIER_LABEL[targetTier] ?? targetTier} plan!`);
         void store.hydrateFromSupabase();
-        setUpgradingTier(null);
+        stopWaiting();
       } else if (result.status === "pending_payment") {
         toast.info("Completing payment now…");
         openPaystackCheckout(result.checkout, targetTier);
         // upgradingTier stays set until the popup callback/close resolves it
       } else if (result.status === "charge_failed") {
-        toast.error("Card charge failed: " + (result.paystack_error || "unknown error"));
-        setUpgradingTier(null);
+        toast.error("Card charge failed: " + (result.paystack_error || "unknown error")
+          + (isRenewal ? ". You can also choose “Pay with another card”." : ""), { duration: 10000 });
+        stopWaiting();
       } else {
         toast.error(result.error || "Something went wrong");
-        setUpgradingTier(null);
+        stopWaiting();
       }
     } catch (e) {
       toast.error("Network error — please try again");
-      setUpgradingTier(null);
+      stopWaiting();
     }
   };
 
@@ -628,27 +650,45 @@ function BillingTab({ organizationName }: { organizationName: string }) {
 
   return (
     <div className="space-y-4">
+      {/* STEP 35c: names the plan the pharmacy pays for (was "Free"), Retry
+          pays for THAT plan (the full monthly bill: plan + any extra staff
+          seats), and "Pay with another card" opens Paystack even when a card
+          is saved (the banner always said "update your card"). */}
       {inGrace && (
-        <div className="flex items-start gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3">
+        <div className="flex flex-col gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 sm:flex-row sm:items-start">
           <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
           <div className="flex-1 text-sm">
             <p className="font-medium text-red-300">
-              We couldn't renew your {TIER_LABEL[currentTier] ?? currentTier} subscription
+              We couldn't renew your {TIER_LABEL[paidTier] ?? paidTier} subscription
             </p>
             <p className="text-xs text-red-300/80 mt-0.5">
               {graceDaysLeft !== null && graceDaysLeft > 0
-                ? `Your plan will be downgraded to Free in ${graceDaysLeft} day${graceDaysLeft !== 1 ? "s" : ""} unless payment succeeds. Update your card or retry below.`
-                : "Your plan may be downgraded to Free very soon unless payment succeeds. Update your card or retry below."}
+                ? `Your plan will be downgraded to Free in ${graceDaysLeft} day${graceDaysLeft !== 1 ? "s" : ""} unless payment succeeds.`
+                : "Your plan may be downgraded to Free very soon unless payment succeeds."}
+              {" "}Retry charges your saved card for this month's bill (plan + any extra staff seats), or pay with another card.
             </p>
           </div>
-          <Button
-            size="sm"
-            className="shrink-0 bg-red-500 hover:bg-red-400 text-white"
-            onClick={() => upgradeTo(currentTier)}
-            disabled={upgradingTier === currentTier}
-          >
-            {upgradingTier === currentTier ? "Retrying…" : "Retry payment"}
-          </Button>
+          {(paidTier === "basic" || paidTier === "pro") && (
+            <div className="flex shrink-0 flex-wrap gap-2">
+              <Button
+                size="sm"
+                className="shrink-0 bg-red-500 hover:bg-red-400 text-white"
+                onClick={() => upgradeTo(paidTier)}
+                disabled={upgradingTier === paidTier}
+              >
+                {upgradingTier === paidTier && !payingNewCard ? "Retrying…" : "Retry payment"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="shrink-0 border-red-500/50 text-red-300 hover:bg-red-500/10"
+                onClick={() => upgradeTo(paidTier, { useNewCard: true })}
+                disabled={upgradingTier === paidTier}
+              >
+                {upgradingTier === paidTier && payingNewCard ? "Opening…" : "Pay with another card"}
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
