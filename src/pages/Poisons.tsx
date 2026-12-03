@@ -11,13 +11,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { store, useStore } from "@/lib/store";
 import { NGN } from "@/lib/format";
 import { format } from "date-fns";
-import { ShieldAlert, ClipboardPlus, FileDown, ShieldCheck, PackagePlus } from "lucide-react";
+import { ShieldAlert, ClipboardPlus, FileDown, ShieldCheck, PackagePlus, Lock } from "lucide-react";
 import { toast } from "sonner";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { usePlan } from "@/lib/store";
 import { UpgradePrompt } from "@/components/UpgradePrompt";
-import { resolveEffectiveRole } from "@/lib/permissions";
+import { resolveEffectiveRole, canReadRegisterLog, canAddRegisterEntry, canEditProducts } from "@/lib/permissions"; // STEP 33b
 
 // STEP 19d: same receipt number the POS prints (first 8 characters, upper case).
 const receiptNo = (saleId?: string | null) => (saleId ? saleId.slice(0, 8).toUpperCase() : "");
@@ -118,7 +118,17 @@ export default function Poisons() {
   // database also refuses a Cashier's entry without a pharmacist PIN, so the
   // form is shown to the Owner and Pharmacists only.
   const role = resolveEffectiveRole(user);
-  const canAddMissingEntry = role === "Owner" || role === "Pharmacist";
+  const canAddMissingEntry = canAddRegisterEntry(role); // STEP 33b: rule now kept in permissions.ts
+  // STEP 33b: the database shows register entries to the Owner and Pharmacists
+  // only (they hold patients' names and phone numbers), so a Cashier's log came
+  // back empty and the page wrongly said "No controlled dispensings recorded
+  // yet" — and offered a CSV and an Inspection PDF of that empty log. A Cashier
+  // now sees a plain notice instead, plus any entries saved on this device that
+  // have not reached PharmaGuard yet (their own, so they can see them sync).
+  // Exports and "Manage drugs" are for the Owner and Pharmacists.
+  const canSeeLog = canReadRegisterLog(role);
+  const canManageDrugs = canEditProducts(role);
+  const logEntries = canSeeLog ? dispenses : dispenses.filter((d) => d.syncStatus === "pending");
   const controlled = products.filter((p) => p.controlled);
   // STEP 31d: "on hand" lists archived controlled products only while they
   // still hold stock (labelled "archived"). The "Add missing register entry"
@@ -281,22 +291,40 @@ export default function Poisons() {
           </div>
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center lg:shrink-0">
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 p-1.5">
-            <Button variant="ghost" size="sm" onClick={() => navigate("/inventory?filter=controlled")}>
-              <PackagePlus className="mr-1.5 h-4 w-4" />Manage drugs
-            </Button>
-            <Button variant="ghost" size="sm" onClick={exportCsv}><FileDown className="mr-1.5 h-4 w-4" />Export CSV</Button>
-            <Button variant="ghost" size="sm" onClick={exportInspectionPdf}><ShieldCheck className="mr-1.5 h-4 w-4" />Inspection PDF</Button>
-          </div>
+          {(canManageDrugs || canSeeLog) && ( /* STEP 33b */
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 p-1.5">
+              {canManageDrugs && (
+                <Button variant="ghost" size="sm" onClick={() => navigate("/inventory?filter=controlled")}>
+                  <PackagePlus className="mr-1.5 h-4 w-4" />Manage drugs
+                </Button>
+              )}
+              {canSeeLog && <Button variant="ghost" size="sm" onClick={exportCsv}><FileDown className="mr-1.5 h-4 w-4" />Export CSV</Button>}
+              {canSeeLog && <Button variant="ghost" size="sm" onClick={exportInspectionPdf}><ShieldCheck className="mr-1.5 h-4 w-4" />Inspection PDF</Button>}
+            </div>
+          )}
           {canAddMissingEntry && <DispenseDialog products={controlled} />}
         </div>
       </div>
 
       {/* STEP 31c: the statutory dispensing log (the register itself) comes first; stock on hand follows. */}
       <Card className="shadow-card">
-        <CardHeader className="pb-3"><CardTitle className="text-base">Statutory dispensing log ({dispenses.length}) <span className="text-xs font-normal text-muted-foreground">· times in Lagos time (WAT)</span></CardTitle></CardHeader>
+        <CardHeader className="pb-3"><CardTitle className="text-base">Statutory dispensing log{canSeeLog ? ` (${dispenses.length})` : ""} <span className="text-xs font-normal text-muted-foreground">· times in Lagos time (WAT)</span></CardTitle></CardHeader>
         <CardContent className="p-0">
+          {/* STEP 33b: what a Cashier sees instead of the log (see canSeeLog). */}
+          {!canSeeLog && (
+            <div className="flex items-start gap-3 border-t px-6 py-5 text-sm">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+              <div className="space-y-1">
+                <p className="font-medium">Only the Owner and Pharmacists can see the dispensing log.</p>
+                <p className="text-muted-foreground">It holds patients' names and phone numbers. Controlled sales you make at the Sales Counter are still recorded in it, with a pharmacist's PIN.</p>
+                {logEntries.length > 0 && (
+                  <p className="pt-2 text-muted-foreground">Entries saved on this device that have not reached PharmaGuard yet ({logEntries.length}):</p>
+                )}
+              </div>
+            </div>
+          )}
           {/* STEP 31f: own scroll box (see SCROLL_BOX); the extra wrapper div is no longer needed. */}
+          {(canSeeLog || logEntries.length > 0) && ( /* STEP 33b */
           <Table containerClassName={SCROLL_BOX}>
             <TableHeader><TableRow className="hover:bg-transparent">
               <TableHead className={`${TH} ${STICKY_TH}`}>Date</TableHead>
@@ -313,8 +341,8 @@ export default function Poisons() {
               <TableHead className={TH}>Status</TableHead>
             </TableRow></TableHeader>
             <TableBody>
-              {dispenses.length === 0 && <TableRow><TableCell colSpan={12} className="py-8 text-center text-sm text-muted-foreground">No controlled dispensings recorded yet</TableCell></TableRow>}
-              {dispenses.map((d) => (
+              {logEntries.length === 0 && <TableRow><TableCell colSpan={12} className="py-8 text-center text-sm text-muted-foreground">No controlled dispensings recorded yet</TableCell></TableRow>}
+              {logEntries.map((d) => ( /* STEP 33b: all entries, or a Cashier's unsent ones */
                 <TableRow key={d.id} className="group hover:bg-muted">
                   <TableCell className={`${TD} ${STICKY_TD} whitespace-nowrap text-xs`}>
                     {/* STEP 31d: date of supply — the time of sale for entries sent from the pharmacy's own till. */}
@@ -370,6 +398,7 @@ export default function Poisons() {
               ))}
             </TableBody>
           </Table>
+          )}
         </CardContent>
       </Card>
 
