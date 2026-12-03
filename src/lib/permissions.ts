@@ -61,3 +61,23 @@ export function canSeeMargins(
   if (user.memberRole === "Pharmacist") return !!user.canViewMargins;
   return false;
 }
+
+// STEP 33b: the Poisons Register's dispensing log holds patients' names and
+// phone numbers. These must match the database rules on controlled_dispense:
+// only the Owner and Pharmacists may read entries (rule controlled_select) or
+// add one directly (rule controlled_insert). A Cashier's controlled sale is
+// still recorded: at the Sales Counter, with a pharmacist's PIN. The database
+// enforces it; these only decide what the Poisons Register page shows.
+export function canReadRegisterLog(role: Role | null | undefined): boolean {
+  return role === "Owner" || role === "Pharmacist";
+}
+
+export function canAddRegisterEntry(role: Role | null | undefined): boolean {
+  return role === "Owner" || role === "Pharmacist";
+}
+
+// STEP 33b: who may add or change products. Must match the database rules
+// products_insert and products_update (the Owner and Pharmacists).
+export function canEditProducts(role: Role | null | undefined): boolean {
+  return role === "Owner" || role === "Pharmacist";
+}
