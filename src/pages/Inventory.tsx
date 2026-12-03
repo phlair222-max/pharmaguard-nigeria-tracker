@@ -14,7 +14,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Plus, Pencil, Trash2, PackagePlus, Search, Upload, Download, AlertTriangle, ArrowUp, ArrowDown, ArrowUpDown, ShieldAlert, ScanLine, Camera, Pill, ShoppingBasket, GraduationCap, MapPin, Archive, ChevronLeft, ChevronRight } from "lucide-react";
+import { Plus, Pencil, Trash2, PackagePlus, Search, Upload, Download, AlertTriangle, ArrowUp, ArrowDown, ArrowUpDown, ShieldAlert, ScanLine, Camera, Pill, ShoppingBasket, GraduationCap, MapPin, Archive, ChevronLeft, ChevronRight, Lock } from "lucide-react";
 import { store, useStore, Product, salesVelocityMap, movementSpeed } from "@/lib/store";
 import { NGN, expiryTier, expiryBadgeClass, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format";
 import { toast } from "sonner";
@@ -23,6 +23,7 @@ import { cn } from "@/lib/utils";
 import { BarcodeScanner } from "@/components/BarcodeScanner";
 import { ExpiryScanner } from "@/components/ExpiryScanner";
 import { supabase } from "@/integrations/supabase/client";
+import { resolveEffectiveRole, canEditProducts } from "@/lib/permissions"; // STEP 34d
 
 const DEFAULT_CATEGORIES = ["Analgesics","Antibiotics","Antimalarials","Antihypertensives","Antiretrovirals","Antidiabetics","Cardiovascular","Vitamins","Supplements","Contraceptives","Controlled Substances"];
 const DEFAULT_PACK_SIZES = ["10 Tablets","20 Tablets","30 Capsules","Bottle","Sachet","Box","Vial","Tube","5ml","10ml","100ml","Pack of 6","Pack of 10"];
@@ -105,6 +106,13 @@ export default function Inventory() {
   const products = useStore((s) => s.products);
   const sales = useStore((s) => s.sales);
   const suppliers = useStore((s) => s.suppliers);
+  // STEP 34d: only the Owner and Pharmacists may add, change, receive, delete or
+  // restore products. The database refuses everyone else (rules products_insert
+  // and products_update, and delete_or_archive_product since Step 34c), so a
+  // Cashier sees the inventory read-only instead of buttons that fail. The rule
+  // itself lives in permissions.ts (canEditProducts).
+  const user = useStore((s) => s.user);
+  const canEdit = canEditProducts(resolveEffectiveRole(user));
   const [params, setParams] = useSearchParams();
   const filter = params.get("filter") || "all";
   // STEP 23a: filters that follow the Dashboard expiry rule (see the list below).
@@ -451,15 +459,25 @@ export default function Inventory() {
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div>
           <h1 className="text-2xl font-bold tracking-tight md:text-3xl">Inventory</h1>
-          <p className="text-sm text-muted-foreground">Manage products, batches, stock and expiry</p>
+          <p className="text-sm text-muted-foreground">
+            {canEdit ? "Manage products, batches, stock and expiry" : "Products, batches, stock and expiry" /* STEP 34d */}
+          </p>
+          {!canEdit && ( /* STEP 34d */
+            <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Lock className="h-3.5 w-3.5 shrink-0" />
+              View only. The Owner and Pharmacists add products, receive stock and make changes.
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap gap-2">
-          <label className="cursor-pointer">
-            <input type="file" accept=".csv" className="hidden" onChange={(e) => e.target.files && importCSV(e.target.files[0])} />
-            <Button variant="outline" size="sm" asChild><span><Upload className="mr-2 h-4 w-4" />Import CSV</span></Button>
-          </label>
+          {canEdit && ( /* STEP 34d */
+            <label className="cursor-pointer">
+              <input type="file" accept=".csv" className="hidden" onChange={(e) => e.target.files && importCSV(e.target.files[0])} />
+              <Button variant="outline" size="sm" asChild><span><Upload className="mr-2 h-4 w-4" />Import CSV</span></Button>
+            </label>
+          )}
           <Button variant="outline" size="sm" onClick={exportCSV}><Download className="mr-2 h-4 w-4" />Export CSV</Button>
-          <Button size="sm" onClick={openNew}><Plus className="mr-2 h-4 w-4" />Add Product</Button>
+          {canEdit && <Button size="sm" onClick={openNew}><Plus className="mr-2 h-4 w-4" />Add Product</Button>}
         </div>
       </div>
 
@@ -575,7 +593,10 @@ export default function Inventory() {
             containerClassName="w-full overflow-x-auto lg:h-full lg:overflow-y-scroll [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar]:w-2.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground/40"
           >
               <colgroup>
-                <col style={{ width: "19%" }} />
+                {/* STEP 34d: without the actions column (Cashier), its 9% goes to Product (+5)
+                    and Supplier (+4): Supplier is then the last column, and at 8% its heading
+                    and sort arrow stuck out past the table's edge (a 3px sideways scroll). */}
+                <col style={{ width: canEdit ? "19%" : "24%" }} />
                 <col style={{ width: "11%" }} />
                 <col style={{ width: "10%" }} />
                 <col style={{ width: "7%" }} />
@@ -584,8 +605,8 @@ export default function Inventory() {
                 <col style={{ width: "8%" }} />
                 <col style={{ width: "8%" }} />
                 <col style={{ width: "8%" }} />
-                <col style={{ width: "8%" }} />
-                <col style={{ width: "9%" }} />
+                <col style={{ width: canEdit ? "8%" : "12%" }} />
+                {canEdit && <col style={{ width: "9%" }} />}
               </colgroup>
               <TableHeader className="sticky top-0 z-10 bg-card shadow-[0_1px_0_0_hsl(var(--border))]">
                 <TableRow className="hover:bg-transparent">
@@ -617,14 +638,14 @@ export default function Inventory() {
                       <TableHead className="text-right"><SortBtn k="costPrice" label="Cost" align="right" /></TableHead>
                       <TableHead className="text-right"><SortBtn k="sellingPrice" label="Price" align="right" /></TableHead>
                       <TableHead><SortBtn k="supplier" label="Supplier" /></TableHead>
-                      <TableHead></TableHead>
+                      {canEdit && <TableHead></TableHead>}
                     </>;
                   })()}
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {list.length === 0 && (
-                  <TableRow><TableCell colSpan={11} className="py-8 text-center text-sm text-muted-foreground">No products found</TableCell></TableRow>
+                  <TableRow><TableCell colSpan={canEdit ? 11 : 10} className="py-8 text-center text-sm text-muted-foreground">No products found</TableCell></TableRow>
                 )}
                 {pageList.map((p) => {
                   // STEP 31g: a product without an expiry date has no tier and no day count
@@ -726,6 +747,7 @@ export default function Inventory() {
                       <TableCell className="py-3.5 text-right text-xs tabular-nums">{p.costPrice != null ? NGN(p.costPrice) : <span className="text-muted-foreground">—</span>}</TableCell>
                       <TableCell className="py-3.5 text-right font-medium tabular-nums">{NGN(p.sellingPrice)}</TableCell>
                       <TableCell className="py-3.5 text-xs truncate" title={p.supplier}>{p.supplier || <span className="text-muted-foreground/50">—</span>}</TableCell>
+                      {canEdit && ( /* STEP 34d: Restore, Receive stock, Edit, Delete */
                       <TableCell className="py-3.5 text-right">
                         <div className="flex justify-end gap-1">
                           {p.active === false ? (
@@ -744,6 +766,7 @@ export default function Inventory() {
                           )}
                         </div>
                       </TableCell>
+                      )}
                     </TableRow>
                   );
                 })}
