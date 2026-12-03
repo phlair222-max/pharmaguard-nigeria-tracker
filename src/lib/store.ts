@@ -1715,15 +1715,33 @@ export function movementSpeed(unitsLast30: number): "Fast" | "Medium" | "Slow" {
   return "Slow";
 }
 
+// STEP 35c: the grace period after a failed renewal. The Plan & Billing tab
+// promises the paid plan until the pharmacy is moved to Free, and the
+// server keeps the paid plan until the daily renewal job (renew-subscriptions)
+// downgrades it after GRACE_PERIOD_DAYS. Before, the app treated any past
+// "paid until" date as Free at once, so during the grace period paid
+// features were locked, the banner said "Free" and "Retry payment" asked for
+// the Free plan (refused). One extra day is allowed because that job runs
+// once a day; after that the app falls back to Free even if the job did not run.
+export const GRACE_PERIOD_DAYS = 3;
+const GRACE_ALLOWANCE_DAYS = GRACE_PERIOD_DAYS + 1;
+
 export function usePlan() {
   const plan = useStore((s) => s.plan);
   const freePlan = useStore((s) => s.freePlan);
   const user = useStore((s) => s.user);
   const products = useStore((s) => s.products);
 
-  const isExpired = user?.subscriptionExpiresAt
+  const pastPaidDate = user?.subscriptionExpiresAt
     ? new Date(user.subscriptionExpiresAt) < new Date()
     : false;
+  // STEP 35c: inside the grace period the paid plan still counts
+  const graceStart = user?.gracePeriodStartedAt ? new Date(user.gracePeriodStartedAt).getTime() : NaN;
+  const inGraceWindow =
+    user?.billingStatus === "grace_period" &&
+    Number.isFinite(graceStart) &&
+    Date.now() < graceStart + GRACE_ALLOWANCE_DAYS * 86400000;
+  const isExpired = pastPaidDate && !inGraceWindow;
 
   // STEP 19b: an expired subscription falls back to the real Free plan
   // (previously null, which also locked Free features such as the Poisons
