@@ -90,6 +90,8 @@ export type User = {
   subscriptionExpiresAt?: string | null;
   billingStatus?: "active" | "grace_period";
   gracePeriodStartedAt?: string | null;
+  // STEP 35e: the Owner cancelled; the plan stays until subscriptionExpiresAt
+  cancelAtPeriodEnd?: boolean;
 };
 
 export type PlanConfig = {
@@ -1041,7 +1043,7 @@ export const store = {
         supabase.from("sales").select(SALES_SELECT).eq("organization_id", orgId).gte("created_at", cutoff).order("created_at", { ascending: false }),
         supabase.from("products_safe_view").select("*").eq("organization_id", orgId).range(0, 4999),
         (supabase.from as any)("organizations")
-          .select("subscription_tier, subscription_expires_at, billing_status, grace_period_started_at, name, address, phone, email, logo, premise_license, owner_name, owner_photo")
+          .select("subscription_tier, subscription_expires_at, billing_status, grace_period_started_at, cancel_at_period_end, name, address, phone, email, logo, premise_license, owner_name, owner_photo") // STEP 35e: cancel_at_period_end
           .eq("id", orgId).maybeSingle(),
         fetchMargins(cutoff),
       ]);
@@ -1073,11 +1075,13 @@ export const store = {
           const newExpiry = orgR.data.subscription_expires_at ?? null;
           const newBillingStatus = orgR.data.billing_status ?? "active";
           const newGraceStarted = orgR.data.grace_period_started_at ?? null;
+          const newCancel = orgR.data.cancel_at_period_end === true; // STEP 35e
           if (
             db.user.subscriptionTier !== newTier ||
             db.user.subscriptionExpiresAt !== newExpiry ||
             db.user.billingStatus !== newBillingStatus ||
-            db.user.gracePeriodStartedAt !== newGraceStarted
+            db.user.gracePeriodStartedAt !== newGraceStarted ||
+            (db.user.cancelAtPeriodEnd ?? false) !== newCancel
           ) {
             db.user = {
               ...db.user,
@@ -1085,6 +1089,7 @@ export const store = {
               subscriptionExpiresAt: newExpiry,
               billingStatus: newBillingStatus,
               gracePeriodStartedAt: newGraceStarted,
+              cancelAtPeriodEnd: newCancel,
             };
             changed = true;
           }
@@ -1230,7 +1235,7 @@ export const store = {
         (supabase.from as any)("controlled_dispense").select("*").eq("organization_id", orgId).order("at", { ascending: false }),
         (supabase.from as any)("audit_logs").select("*").eq("organization_id", orgId).order("at", { ascending: false }).limit(500),
         supabase.from("profiles").select("*").eq("id", uid).maybeSingle(),
-        (supabase.from as any)("organizations").select("subscription_tier, subscription_expires_at, billing_status, grace_period_started_at, name, address, phone, email, logo, premise_license, owner_name, owner_photo").eq("id", orgId).maybeSingle(),
+        (supabase.from as any)("organizations").select("subscription_tier, subscription_expires_at, billing_status, grace_period_started_at, cancel_at_period_end, name, address, phone, email, logo, premise_license, owner_name, owner_photo").eq("id", orgId).maybeSingle(), // STEP 35e: cancel_at_period_end
         (supabase.from as any)("plan_config").select("*"),
         fetchMargins(cutoff),
       ]);
@@ -1271,6 +1276,7 @@ export const store = {
         subscriptionExpiresAt: orgExpiry,
         billingStatus: orgBillingStatus,
         gracePeriodStartedAt: orgGraceStarted,
+        cancelAtPeriodEnd: (orgR as any)?.data?.cancel_at_period_end === true, // STEP 35e
       };
 
       const plans: any[] = (planR as any)?.data || [];
@@ -1766,5 +1772,6 @@ export function usePlan() {
     staffLimit:   effectivePlan?.maxStaff   ?? 1,
     billingStatus: user?.billingStatus ?? "active",
     gracePeriodStartedAt: user?.gracePeriodStartedAt ?? null,
+    cancelAtPeriodEnd: user?.cancelAtPeriodEnd ?? false, // STEP 35e
   };
 }
