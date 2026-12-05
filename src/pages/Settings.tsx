@@ -514,6 +514,9 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   const [loadingPlans, setLoadingPlans] = useState(true);
   const [upgradingTier, setUpgradingTier] = useState<string | null>(null);
   const [payingNewCard, setPayingNewCard] = useState(false); // STEP 35c
+  // STEP 35e: Cancel subscription / Keep my plan
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const [subBusy, setSubBusy] = useState(false);
 
   usePaystack();
 
@@ -642,6 +645,55 @@ function BillingTab({ organizationName }: { organizationName: string }) {
     return Math.max(0, Math.ceil(GRACE_PERIOD_DAYS - elapsedDays));
   })();
 
+  // STEP 35e: Cancel (Owner only; the database checks it too). With paid time
+  // left the plan stays until the paid-until date and nothing more is charged;
+  // in the grace period (nothing paid ahead) it moves to Free at once. Not
+  // offered for a plan with no paid-until date (managed by PharmaGuard).
+  const cancelled = plan.cancelAtPeriodEnd;
+  const paidUntil = user?.subscriptionExpiresAt ? new Date(user.subscriptionExpiresAt) : null;
+  const paidTimeLeft = !!paidUntil && paidUntil.getTime() > Date.now();
+  const isPaidPlan = paidTier === "basic" || paidTier === "pro";
+  const showsPaidPlan = isPaidPlan && currentTier === paidTier; // the card shows the paid plan, not Free
+  const showCancel = showsPaidPlan && !!paidUntil && !cancelled && (paidTimeLeft || inGrace);
+  const showKeep = showsPaidPlan && cancelled && paidTimeLeft;
+  const paidLabel = TIER_LABEL[paidTier] ?? paidTier;
+  const paidUntilText = paidUntil ? format(paidUntil, "dd MMM yyyy") : "";
+
+  const cancelSubscription = async () => {
+    setSubBusy(true);
+    try {
+      const { data, error } = await (supabase.rpc as any)("cancel_my_subscription");
+      if (error) { toast.error(error.message || "Could not cancel the subscription"); return; }
+      if (data?.status === "moved_to_free") {
+        toast.success("Subscription cancelled — your pharmacy is now on the Free plan.");
+      } else {
+        const ends = data?.ends_at ? new Date(data.ends_at) : paidUntil;
+        toast.success(`Subscription cancelled. Your ${paidLabel} plan stays until ${ends ? format(ends, "dd MMM yyyy") : "the end of the paid period"}; nothing more will be charged.`, { duration: 10000 });
+      }
+      void store.hydrateFromSupabase();
+    } catch {
+      toast.error("Network error — please try again");
+    } finally {
+      setSubBusy(false);
+      setConfirmCancel(false);
+    }
+  };
+
+  const keepPlan = async () => {
+    setSubBusy(true);
+    try {
+      const { data, error } = await (supabase.rpc as any)("resume_my_subscription");
+      if (error) { toast.error(error.message || "Could not undo the cancellation"); return; }
+      const renews = data?.renews_at ? new Date(data.renews_at) : paidUntil;
+      toast.success(`Cancellation undone. Your ${paidLabel} plan renews on ${renews ? format(renews, "dd MMM yyyy") : "its usual date"} as before.`);
+      void store.hydrateFromSupabase();
+    } catch {
+      toast.error("Network error — please try again");
+    } finally {
+      setSubBusy(false);
+    }
+  };
+
   const currentPlanRow = plans.find((p) => p.tier === currentTier);
   const upgradableTiers = plans
     .filter((p) => UPGRADE_ORDER.indexOf(p.tier) > UPGRADE_ORDER.indexOf(currentTier))
@@ -703,12 +755,27 @@ function BillingTab({ organizationName }: { organizationName: string }) {
           </div>
           {currentTier !== "free" && user?.subscriptionExpiresAt && (
             <p className="text-xs text-muted-foreground">
-              {inGrace ? "Payment overdue since" : "Renews on"}{" "}
+              {inGrace ? "Payment overdue since" : cancelled ? "Cancelled — ends on" : "Renews on" /* STEP 35e */}{" "}
               {format(new Date(user.subscriptionExpiresAt), "dd MMM yyyy")}
+              {cancelled && !inGrace ? ". Nothing more will be charged; after that date your pharmacy moves to the Free plan." : ""}
             </p>
           )}
           {currentTier === "free" && (
             <p className="text-xs text-muted-foreground">No active subscription — upgrade below to unlock more features.</p>
+          )}
+          {/* STEP 35e: Cancel subscription / Keep my plan */}
+          {(showCancel || showKeep) && (
+            <div className="flex flex-wrap items-center gap-2 pt-2">
+              {showKeep ? (
+                <Button size="sm" onClick={keepPlan} disabled={subBusy}>
+                  {subBusy ? "Saving…" : "Keep my plan"}
+                </Button>
+              ) : (
+                <Button size="sm" variant="outline" className="text-muted-foreground" onClick={() => setConfirmCancel(true)} disabled={subBusy}>
+                  {subBusy ? "Cancelling…" : "Cancel subscription"}
+                </Button>
+              )}
+            </div>
           )}
         </CardContent>
       </Card>
@@ -747,7 +814,30 @@ function BillingTab({ organizationName }: { organizationName: string }) {
       <p className="text-xs text-muted-foreground">
         Subscriptions renew automatically every 30 days using your saved card. If a renewal charge fails,
         you'll get a {GRACE_PERIOD_DAYS}-day grace period to update payment before being moved back to Free.
+        {" "}You can cancel at any time: your plan stays until the end of the period you have paid for. {/* STEP 35e */}
       </p>
+
+      {/* STEP 35e: confirm before cancelling */}
+      <AlertDialog open={confirmCancel} onOpenChange={(o) => { if (!subBusy) setConfirmCancel(o); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {inGrace ? `Cancel your ${paidLabel} subscription now?` : `Cancel your ${paidLabel} subscription?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {inGrace
+                ? "No paid time is left, so your pharmacy moves to the Free plan now: paid features switch off, and your Pharmacists and Cashiers are suspended (their records are kept, and you can reactivate them if you upgrade again)."
+                : `Your ${paidLabel} plan stays until ${paidUntilText}, and nothing more will be charged. After that date your pharmacy moves to the Free plan: paid features switch off, and your Pharmacists and Cashiers are suspended (their records are kept, and you can reactivate them if you upgrade again). You can undo this at any time before ${paidUntilText}. Your saved card stays on file but will not be charged.`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={subBusy}>Keep my plan</AlertDialogCancel>
+            <AlertDialogAction className="bg-red-600 hover:bg-red-700" disabled={subBusy} onClick={() => { void cancelSubscription(); }}>
+              Cancel subscription
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
