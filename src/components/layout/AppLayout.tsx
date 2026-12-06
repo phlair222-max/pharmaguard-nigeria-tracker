@@ -46,6 +46,7 @@ function AppSidebar() {
   const isPlatformAdmin = user?.username?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
   const planGates = usePlan();
   const role = resolveEffectiveRole(user);
+  const isApiClient = user?.isApiClient === true; // STEP 36f
 
   const adminItem = { title: "Platform Admin", url: "/admin", icon: ShieldCheck };
 
@@ -83,7 +84,8 @@ function AppSidebar() {
             <SidebarMenu>
               {ALL_ITEMS.map((item) => {
                 // Role gate — single source of truth in permissions.ts
-                if (!canAccessPage(role, item.page)) return null;
+                // (STEP 36f: an API client sees only its own pages)
+                if (!canAccessPage(role, item.page, isApiClient)) return null;
                 // Plan gate check (same for all roles — plan belongs to the org, not the user)
                 const planLocked = item.planKey ? !planGates[item.planKey as keyof typeof planGates] : false;
                 // Non-Owner roles can't upgrade the plan themselves — hide
@@ -208,7 +210,10 @@ function UserBadge({ collapsed }: { collapsed: boolean }) {
   // new Plan & Billing tab via ?tab=billing instead of dropping the Owner
   // on the generic Details tab.
   const isOwner = user.memberRole === "Owner" || (!user.memberRole && user.role === "Admin");
-  const canUpgrade = isOwner && plan.tier !== "pro";
+  // STEP 36f: an API client pays for the API-only plan only, so it never sees
+  // "Upgrade to Pro"; on Free (not paid) it sees "Renew API-only plan".
+  const isApiClient = user.isApiClient === true;
+  const canUpgrade = isOwner && (isApiClient ? plan.tier === "free" : plan.tier !== "pro");
 
   return (
     <div className="flex flex-col gap-1.5 p-2">
@@ -237,7 +242,7 @@ function UserBadge({ collapsed }: { collapsed: boolean }) {
           onClick={() => navigate("/settings?tab=billing")}
         >
           <Zap className="h-3 w-3" />
-          {plan.tier === "free" ? "Upgrade plan" : "Upgrade to Pro"}
+          {isApiClient ? "Renew API-only plan" : plan.tier === "free" ? "Upgrade plan" : "Upgrade to Pro" /* STEP 36f */}
         </Button>
       )}
 
