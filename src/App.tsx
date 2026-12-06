@@ -25,7 +25,7 @@ import { store } from "@/lib/store";
 import { supabase } from "@/integrations/supabase/client";
 import type { Session } from "@supabase/supabase-js";
 import { Loader2 } from "lucide-react";
-import RouteGuard from "@/components/RouteGuard";
+import RouteGuard, { ApiClientPageGate } from "@/components/RouteGuard"; // STEP 36f: + ApiClientPageGate
 
 const queryClient = new QueryClient();
 
@@ -238,10 +238,10 @@ const App = () => (
             <Route path="/login" element={<Login />} />
             <Route path="/auth/callback" element={<AuthCallback />} />
             <Route element={<SessionGate><AppLayout /></SessionGate>}>
-              <Route path="/dashboard" element={<Dashboard />} />
+              <Route path="/dashboard" element={<ApiClientPageGate page="dashboard"><Dashboard /></ApiClientPageGate>} /> {/* STEP 36f */}
               <Route path="/inventory" element={<Inventory />} />
               <Route path="/pos" element={<POS />} />
-              <Route path="/sales" element={<SalesHistory />} />
+              <Route path="/sales" element={<ApiClientPageGate page="salesHistory"><SalesHistory /></ApiClientPageGate>} /> {/* STEP 36f */}
               <Route path="/suppliers" element={<RouteGuard page="suppliers"><Suppliers /></RouteGuard>} />
               <Route path="/reports" element={<RouteGuard page="reports"><Reports /></RouteGuard>} />
               <Route path="/forecast" element={<RouteGuard page="forecast"><Forecast /></RouteGuard>} />
