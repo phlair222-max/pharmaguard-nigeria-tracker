@@ -16,7 +16,7 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Plus, Pencil, Trash2, PackagePlus, Search, Upload, Download, AlertTriangle, ArrowUp, ArrowDown, ArrowUpDown, ShieldAlert, ScanLine, Camera, Pill, ShoppingBasket, GraduationCap, MapPin, Archive, ChevronLeft, ChevronRight, Lock } from "lucide-react";
 import { store, useStore, Product, salesVelocityMap, movementSpeed } from "@/lib/store";
-import { NGN, expiryTier, expiryBadgeClass, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format";
+import { NGN, expiryTier, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format"; // STEP 36f: expiryBadgeClass no longer used here
 import { toast } from "sonner";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
@@ -112,7 +112,10 @@ export default function Inventory() {
   // Cashier sees the inventory read-only instead of buttons that fail. The rule
   // itself lives in permissions.ts (canEditProducts).
   const user = useStore((s) => s.user);
-  const canEdit = canEditProducts(resolveEffectiveRole(user));
+  // STEP 36f: in an API client nobody edits products here: they are managed
+  // through the API (the database refuses it too since Step 36b)
+  const isApiClient = user?.isApiClient === true;
+  const canEdit = canEditProducts(resolveEffectiveRole(user), isApiClient);
   const [params, setParams] = useSearchParams();
   const filter = params.get("filter") || "all";
   // STEP 23a: filters that follow the Dashboard expiry rule (see the list below).
@@ -465,7 +468,9 @@ export default function Inventory() {
           {!canEdit && ( /* STEP 34d */
             <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
               <Lock className="h-3.5 w-3.5 shrink-0" />
-              View only. The Owner and Pharmacists add products, receive stock and make changes.
+              {isApiClient /* STEP 36f */
+                ? "View only. This pharmacy's products are managed through the PharmaGuard API."
+                : "View only. The Owner and Pharmacists add products, receive stock and make changes."}
             </p>
           )}
         </div>
@@ -593,19 +598,21 @@ export default function Inventory() {
             containerClassName="w-full overflow-x-auto lg:h-full lg:overflow-y-scroll [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar]:w-2.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground/40"
           >
               <colgroup>
-                {/* STEP 34d: without the actions column (Cashier), its 9% goes to Product (+5)
-                    and Supplier (+4): Supplier is then the last column, and at 8% its heading
-                    and sort arrow stuck out past the table's edge (a 3px sideways scroll). */}
-                <col style={{ width: canEdit ? "19%" : "24%" }} />
+                {/* STEP 36f: 9 columns instead of 11 (8 instead of 10 without the actions
+                    column). The expiry status now sits under the expiry date, and the reorder
+                    level under the stock number, so the freed space goes to the product name.
+                    Before, product names were cut off in most rows, the status pill spilled
+                    into the Stock column, and the Stock/Reorder headings overlapped.
+                    Without the actions column (view only), its 9% goes to Product (+6) and
+                    Supplier (+3); Supplier is then the last column (see STEP 34d). */}
+                <col style={{ width: canEdit ? "23%" : "29%" }} />
                 <col style={{ width: "11%" }} />
-                <col style={{ width: "10%" }} />
-                <col style={{ width: "7%" }} />
-                <col style={{ width: "6%" }} />
-                <col style={{ width: "6%" }} />
+                <col style={{ width: "14%" }} />
+                <col style={{ width: "9%" }} />
+                <col style={{ width: "9%" }} />
                 <col style={{ width: "8%" }} />
-                <col style={{ width: "8%" }} />
-                <col style={{ width: "8%" }} />
-                <col style={{ width: canEdit ? "8%" : "12%" }} />
+                <col style={{ width: "9%" }} />
+                <col style={{ width: canEdit ? "8%" : "11%" }} />
                 {canEdit && <col style={{ width: "9%" }} />}
               </colgroup>
               <TableHeader className="sticky top-0 z-10 bg-card shadow-[0_1px_0_0_hsl(var(--border))]">
@@ -628,24 +635,24 @@ export default function Inventory() {
                       </button>
                     );
                     return <>
+                      {/* STEP 36f: no separate Status and Reorder headings (see the colgroup);
+                          px-3 instead of px-4 on the narrow columns so headings and values fit */}
                       <TableHead className="pl-4"><SortBtn k="name" label="Product" /></TableHead>
-                      <TableHead><SortBtn k="batch" label="Batch" /></TableHead>
-                      <TableHead><SortBtn k="expiry" label="Expiry" /></TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead className="text-right"><SortBtn k="quantity" label="Stock" align="right" /></TableHead>
-                      <TableHead className="text-right"><SortBtn k="reorderLevel" label="Reorder" align="right" /></TableHead>
-                      <TableHead>Movement</TableHead>
-                      <TableHead className="text-right"><SortBtn k="costPrice" label="Cost" align="right" /></TableHead>
-                      <TableHead className="text-right"><SortBtn k="sellingPrice" label="Price" align="right" /></TableHead>
-                      <TableHead><SortBtn k="supplier" label="Supplier" /></TableHead>
-                      {canEdit && <TableHead></TableHead>}
+                      <TableHead className="px-3"><SortBtn k="batch" label="Batch" /></TableHead>
+                      <TableHead className="px-3"><SortBtn k="expiry" label="Expiry" /></TableHead>
+                      <TableHead className="px-3 text-right"><SortBtn k="quantity" label="Stock" align="right" /></TableHead>
+                      <TableHead className="px-3">Movement</TableHead>
+                      <TableHead className="px-3 text-right"><SortBtn k="costPrice" label="Cost" align="right" /></TableHead>
+                      <TableHead className="px-3 text-right"><SortBtn k="sellingPrice" label="Price" align="right" /></TableHead>
+                      <TableHead className="px-3"><SortBtn k="supplier" label="Supplier" /></TableHead>
+                      {canEdit && <TableHead className="px-3"></TableHead>}
                     </>;
                   })()}
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {list.length === 0 && (
-                  <TableRow><TableCell colSpan={canEdit ? 11 : 10} className="py-8 text-center text-sm text-muted-foreground">No products found</TableCell></TableRow>
+                  <TableRow><TableCell colSpan={canEdit ? 9 : 8} /* STEP 36f */ className="py-8 text-center text-sm text-muted-foreground">No products found</TableCell></TableRow>
                 )}
                 {pageList.map((p) => {
                   // STEP 31g: a product without an expiry date has no tier and no day count
@@ -677,22 +684,13 @@ export default function Inventory() {
                           </span>
                           {p.itemType === "non_pharmaceutical" && <ShoppingBasket className="h-3.5 w-3.5 shrink-0 text-muted-foreground" title="Non-pharmaceutical item" />}
                           {p.controlled && <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-destructive" title="Controlled drug" />}
-                          {controlledMissingLocation && (
-                            <span
-                              className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0 text-[10px] font-medium text-amber-600 dark:text-amber-500"
-                              title="Controlled drug with no shelf location recorded — consider recording where this is securely stored"
-                            >
-                              <MapPin className="h-2.5 w-2.5" /> No location
-                            </span>
-                          )}
-                          {low && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-destructive" />}
-                          {/* STEP 23a: label archived rows (they appear in the expiry filters) */}
-                          {p.active === false && (
-                            <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-muted-foreground/40 bg-muted px-1 py-0 text-[10px] font-medium text-muted-foreground">
-                              <Archive className="h-2.5 w-2.5" /> Archived
-                            </span>
-                          )}
+                          {/* STEP 36f: no low-stock triangle here any more; "Low" now sits next to
+                              the stock number, and the triangle was cutting off the name */}
                         </div>
+                        {/* STEP 36f: the "No location" and "Archived" labels moved from the
+                            name's line to this second line, and never wrap. On the first
+                            line they squeezed the name (cut off in most rows) and "No
+                            location" broke onto two lines, making rows tall and uneven. */}
                         <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
                           <span className="truncate">
                             {[p.category, p.generic, p.nafdac, p.packSize].filter(Boolean).join(" · ")}
@@ -702,53 +700,77 @@ export default function Inventory() {
                               <MapPin className="h-2.5 w-2.5" /> {shelfLoc}
                             </span>
                           )}
+                          {controlledMissingLocation && (
+                            <span
+                              className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0 text-[10px] font-medium text-amber-600 dark:text-amber-500"
+                              title="Controlled drug with no shelf location recorded — consider recording where this is securely stored"
+                            >
+                              <MapPin className="h-2.5 w-2.5" /> No location
+                            </span>
+                          )}
+                          {/* STEP 23a: label archived rows (they appear in the expiry filters) */}
+                          {p.active === false && (
+                            <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-muted-foreground/40 bg-muted px-1 py-0 text-[10px] font-medium text-muted-foreground">
+                              <Archive className="h-2.5 w-2.5" /> Archived
+                            </span>
+                          )}
                         </div>
                       </TableCell>
-                      <TableCell className="py-3.5 text-xs">
+                      <TableCell className="px-3 py-3.5 text-xs truncate" title={p.batch || undefined}>
                         {p.batch ? (
                           <span className="font-mono text-muted-foreground whitespace-nowrap">{p.batch}</span>
                         ) : (
                           <span className="text-muted-foreground/50">—</span>
                         )}
                       </TableCell>
-                      <TableCell className="py-3.5 text-xs whitespace-nowrap">
+                      {/* STEP 36f: the expiry status (Safe / Warning / Critical / Expired) is
+                          shown under the date, in its colour, instead of in its own column */}
+                      <TableCell className="px-3 py-3.5 text-xs whitespace-nowrap">
                         {known ? (
                           <>
                             <div>{format(new Date(p.expiry), "dd MMM yyyy")}</div>
-                            <div className="text-[11px] text-muted-foreground">{days < 0 ? `${-days}d ago` : `${days}d left`}</div>
+                            <div className={cn("mt-0.5 flex min-w-0 items-center gap-1 text-[11px] font-medium",
+                              tier === "red" ? "text-destructive" : tier === "yellow" ? "text-warning" : "text-success")}
+                              title={`${tierLabel} · ${days < 0 ? `expired ${-days} days ago` : `${days} days left`}`}>
+                              <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full",
+                                tier === "red" ? "bg-destructive" : tier === "yellow" ? "bg-warning" : "bg-success")} />
+                              <span className="truncate">{tierLabel} · {days < 0 ? `${-days}d ago` : `${days}d left`}</span>
+                            </div>
                           </>
                         ) : (
                           /* STEP 31g: this line crashed the page for a product with no expiry date */
-                          <span className="text-warning" title="No expiry date on file — edit the product to add it">No expiry</span>
+                          <span className="inline-flex items-center gap-1 font-medium text-warning" title="No expiry date on file — edit the product to add it">
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+                            No expiry
+                          </span>
                         )}
-                      </TableCell>
-                      <TableCell className="py-3.5">
-                        <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap",
-                          tier ? expiryBadgeClass(tier) : "border-warning bg-warning/10 text-warning" /* STEP 31g */)}>
-                          <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", !tier ? "bg-warning" : tier === "red" ? "bg-destructive" : tier === "yellow" ? "bg-warning" : "bg-success")} />
-                          {tierLabel}
-                        </span>
                       </TableCell>
                       {/* STEP 18b: the table uses fixed column widths, so the old
                           "LOW STOCK" label was wider than the Stock column and
                           spilled into the Reorder column. Now a short "Low" tag,
                           stacked under the number and right-aligned with it. */}
-                      <TableCell className="py-3.5 text-right">
+                      {/* STEP 36f: the reorder level is shown under the stock number instead
+                          of in its own column; the "Low" tag moved next to the number */}
+                      <TableCell className="px-3 py-3.5 text-right" title={`Reorder level: ${p.reorderLevel}`}>
                         <div className="flex flex-col items-end leading-tight">
-                          <span className={cn("font-semibold tabular-nums", low && "text-destructive")}>{p.quantity}</span>
-                          {low && <span className="mt-0.5 text-[10px] font-medium uppercase text-destructive">Low</span>}
+                          <span className="inline-flex items-baseline gap-1">
+                            {low && <span className="text-[10px] font-medium uppercase text-destructive">Low</span>}
+                            <span className={cn("font-semibold tabular-nums", low && "text-destructive")}>{p.quantity}</span>
+                          </span>
+                          <span className="mt-0.5 max-w-full truncate text-[10px] tabular-nums text-muted-foreground">
+                            reorder {p.reorderLevel}
+                          </span>
                         </div>
                       </TableCell>
-                      <TableCell className="py-3.5 text-right text-xs tabular-nums text-muted-foreground">{p.reorderLevel}</TableCell>
-                      <TableCell className="py-3.5">
+                      <TableCell className="px-3 py-3.5">
                         <Badge variant="outline" className={cn("whitespace-nowrap", movementBadgeClass(speed))}>{speed}</Badge>
                         <div className="text-[10px] text-muted-foreground mt-1">{sold30}/30d</div>
                       </TableCell>
-                      <TableCell className="py-3.5 text-right text-xs tabular-nums">{p.costPrice != null ? NGN(p.costPrice) : <span className="text-muted-foreground">—</span>}</TableCell>
-                      <TableCell className="py-3.5 text-right font-medium tabular-nums">{NGN(p.sellingPrice)}</TableCell>
-                      <TableCell className="py-3.5 text-xs truncate" title={p.supplier}>{p.supplier || <span className="text-muted-foreground/50">—</span>}</TableCell>
+                      <TableCell className="px-3 py-3.5 text-right text-xs tabular-nums">{p.costPrice != null ? NGN(p.costPrice) : <span className="text-muted-foreground">—</span>}</TableCell>
+                      <TableCell className="px-3 py-3.5 text-right font-medium tabular-nums">{NGN(p.sellingPrice)}</TableCell>
+                      <TableCell className="px-3 py-3.5 text-xs truncate" title={p.supplier}>{p.supplier || <span className="text-muted-foreground/50">—</span>}</TableCell>
                       {canEdit && ( /* STEP 34d: Restore, Receive stock, Edit, Delete */
-                      <TableCell className="py-3.5 text-right">
+                      <TableCell className="px-3 py-3.5 text-right">
                         <div className="flex justify-end gap-1">
                           {p.active === false ? (
                             <Button
