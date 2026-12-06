@@ -60,6 +60,8 @@ import {
   Check,
   Lock,
   Loader2,
+  UserCheck, // STEP 36g
+  Send,      // STEP 36g
 } from "lucide-react";
 import {
   ALL_SCOPES,
@@ -68,7 +70,9 @@ import {
   type ApiKey,
   type ApiClientOrg,
   type ApiEligiblePharmacy,   // STEP 30f
-  createApiOnlyOrg,
+  createApiClient,            // STEP 36g: replaces createApiOnlyOrg
+  inviteApiClientOwner,       // STEP 36g
+  setApiClientPaidUntil,      // STEP 36g
   listApiClientOrgs,
   listApiEligiblePharmacies,  // STEP 30f
   setOrgApiAccess,
@@ -90,6 +94,7 @@ type OrgRow = {
   status: string;
   subscription_tier: string;
   subscription_expires_at: string | null;
+  is_api_client?: boolean | null; // STEP 36g
   created_at: string;
   member_count: number;
   product_count: number;
@@ -97,6 +102,17 @@ type OrgRow = {
 };
 
 const TIERS = ["free", "basic", "pro"];
+
+// STEP 36g: an API client (Step 36c) can only be on Free or the API-only plan,
+// and any other pharmacy only on Free, Basic or Pro: the database refuses a
+// payment for the wrong kind of plan, so the Admin page offers only these.
+const API_CLIENT_TIERS = ["free", "api_only"];
+function isApiClientOrg(o: { is_api_client?: boolean | null; subscription_tier: string }) {
+  return o.is_api_client === true || o.subscription_tier === "api_only";
+}
+function tierLabel(tier: string) {
+  return tier === "api_only" ? "API only" : tier;
+}
 
 type PlanRow = {
   tier: string;
@@ -166,6 +182,7 @@ type OrgSnapshot = {
 function tierColor(tier: string) {
   if (tier === "pro") return "bg-violet-500/15 text-violet-400 border-violet-500/30";
   if (tier === "basic") return "bg-blue-500/15 text-blue-400 border-blue-500/30";
+  if (tier === "api_only") return "bg-teal-500/15 text-teal-400 border-teal-500/30"; // STEP 36g
   return "bg-zinc-500/15 text-zinc-400 border-zinc-500/30";
 }
 
@@ -486,6 +503,10 @@ export default function AdminDashboard() {
                     >
                       <td className="px-4 py-3 font-medium max-w-[160px] truncate">
                         {org.name}
+                        {/* STEP 36g: API clients are marked (one on Free looks like any other Free pharmacy) */}
+                        {isApiClientOrg(org) && (
+                          <div className="text-[10px] font-normal text-teal-400">API client</div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-muted-foreground max-w-[180px] truncate text-xs">
                         {org.owner_email}
@@ -524,12 +545,12 @@ export default function AdminDashboard() {
                         >
                           <SelectTrigger className="h-7 w-[90px] text-xs border-0 bg-transparent p-0 focus:ring-0">
                             <Badge className={`text-xs border ${tierColor(org.subscription_tier)}`}>
-                              {org.subscription_tier}
+                              {tierLabel(org.subscription_tier) /* STEP 36g */}
                             </Badge>
                           </SelectTrigger>
                           <SelectContent>
-                            {TIERS.map((t) => (
-                              <SelectItem key={t} value={t}>{t}</SelectItem>
+                            {(isApiClientOrg(org) ? API_CLIENT_TIERS : TIERS).map((t) => ( /* STEP 36g */
+                              <SelectItem key={t} value={t}>{tierLabel(t)}</SelectItem>
                             ))}
                           </SelectContent>
                         </Select>
@@ -823,6 +844,7 @@ function PlanConfigTab() {
   const tierColor = (tier: string) => {
     if (tier === "pro") return "border-violet-500/40 bg-violet-500/5";
     if (tier === "basic") return "border-blue-500/40 bg-blue-500/5";
+    if (tier === "api_only") return "border-teal-500/40 bg-teal-500/5"; // STEP 36g
     return "border-zinc-500/40";
   };
 
@@ -830,15 +852,24 @@ function PlanConfigTab() {
     <div className="space-y-4">
       <div>
         <h2 className="text-lg font-semibold">Plan Configuration</h2>
-        <p className="text-sm text-muted-foreground">Edit pricing and feature limits for each pharmacy subscription tier (Free / Basic / Pro). This does not affect API Clients — those are configured separately in the API Clients tab.</p>
+        {/* STEP 36g: the API-only plan is shown and edited here too (since Step 36d
+            API clients pay for it by card each month, like Basic and Pro) */}
+        <p className="text-sm text-muted-foreground">Edit pricing and feature limits for each plan: Free, Basic and Pro for pharmacies, and API Only for API clients (pharmacies that use PharmaGuard through the API).</p>
       </div>
-      <div className="grid gap-4 md:grid-cols-3">
-        {plans.filter((p) => p.tier !== "api_only").map((plan) => (
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        {plans.map((plan) => (
           <div key={plan.tier} className={`rounded-xl border p-4 space-y-4 ${tierColor(plan.tier)}`}>
             <div className="flex items-center justify-between">
               <h3 className="font-semibold capitalize">{plan.display_name}</h3>
-              <Badge variant="outline" className="text-xs capitalize">{plan.tier}</Badge>
+              <Badge variant="outline" className="text-xs capitalize">{plan.tier === "api_only" ? "API only" : plan.tier}</Badge>
             </div>
+            {plan.tier === "api_only" && ( /* STEP 36g */
+              <p className="text-xs text-muted-foreground">
+                For API clients only. They see POS, Inventory (view only), Poisons Register,
+                Reports, Audit Trail and Settings, and can add Pharmacists only (no Cashiers),
+                whatever the switches below say.
+              </p>
+            )}
 
             <div className="space-y-3">
               <div>
@@ -942,19 +973,59 @@ function PlanConfigTab() {
 }
 
 // ── API Clients Tab ────────────────────────────────────────────────────────────
-// Standalone B2B product — completely separate from pharmacy app subscriptions.
-// API clients (hospitals, chains, developers) never log into the pharmacy app.
-// They exist here only: create the client, flip access on, generate a key,
-// hand the key to the client. No pharmacy owner ever sees this tab or these orgs.
+// STEP 36g: an API client is a pharmacy that uses PharmaGuard through the API
+// (Steps 36b-36f). The admin creates it here with its Owner's email and a free
+// start; the Owner signs in with that email, takes it over, pays for the
+// API-only plan by card each month and adds Pharmacists. An API client set up
+// before that (like Sola) is handed over with "Hand over". Keys are still
+// created here and handed to the client. (Before Step 36, API clients never
+// logged into the pharmacy app.)
 // STEP 30f: a pharmacy whose plan includes API access (today: Pro) can also be
 // given API access here; it then appears in this list and gets keys the same way.
+
+// STEP 36g: "free until" dates. A date picked here means the end of that day
+// in Lagos (23:59 WAT), so "free until 5 Jan" includes all of 5 Jan.
+const DAY_MS = 86400000;
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/; // the same check the database makes
+const lagosDay = (d: Date) => new Date(d.getTime() + 3600000).toISOString().slice(0, 10); // WAT is UTC+1 all year
+const endOfLagosDay = (ymd: string) => new Date(`${ymd}T23:59:00+01:00`).toISOString();
+const daysFromToday = (n: number) => lagosDay(new Date(Date.now() + n * DAY_MS));
+const oneYearFromNow = () => { const d = new Date(); d.setFullYear(d.getFullYear() + 1); return d; };
+const lastFreeDay = () => lagosDay(new Date(oneYearFromNow().getTime() - DAY_MS));
+const fmtDay = (iso: string) =>
+  new Date(iso).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "Africa/Lagos" });
+function freeUntilProblem(ymd: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return "Choose the date the free start ends";
+  const t = new Date(endOfLagosDay(ymd)).getTime();
+  if (!(t > Date.now())) return "The free start must end in the future";
+  if (t > oneYearFromNow().getTime()) return "The free start can be at most one year";
+  return null;
+}
+// what an API client's plan looks like today, in words
+function apiClientPlanText(org: ApiClientOrg): string {
+  if (org.subscriptionTier === "free") return "On Free: no plan, so the API is off. Its Owner can subscribe again in Settings > Plan & Billing.";
+  if (org.subscriptionTier !== "api_only") return `Plan: ${org.subscriptionTier}`;
+  if (!org.subscriptionExpiresAt) return "API-only plan with no end date (run by PharmaGuard)";
+  const day = fmtDay(org.subscriptionExpiresAt);
+  if (org.billingStatus === "grace_period") return `API-only plan: the renewal payment failed (grace period; was paid until ${day})`;
+  if (org.cancelAtPeriodEnd) return `API-only plan, cancelled: ends ${day}`;
+  if (new Date(org.subscriptionExpiresAt).getTime() <= Date.now()) return `API-only plan ended ${day} (renewal due)`;
+  return `API-only plan, paid until ${day}`;
+}
+
 function ApiClientsTab() {
   const [orgs, setOrgs] = useState<ApiClientOrg[]>([]);
   const [loading, setLoading] = useState(true);
   const [showNewOrgForm, setShowNewOrgForm] = useState(false);
   const [newOrgName, setNewOrgName] = useState("");
-  const [newOrgEmail, setNewOrgEmail] = useState("");
+  const [newOrgEmail, setNewOrgEmail] = useState(""); // STEP 36g: the Owner's email
+  const [newFreeUntil, setNewFreeUntil] = useState(() => daysFromToday(30)); // STEP 36g
   const [creatingOrg, setCreatingOrg] = useState(false);
+  // STEP 36g: "Hand over" dialog
+  const [handoverOrg, setHandoverOrg] = useState<ApiClientOrg | null>(null);
+  const [handoverEmail, setHandoverEmail] = useState("");
+  const [handoverUntil, setHandoverUntil] = useState("");
+  const [handingOver, setHandingOver] = useState(false);
   const [expandedOrgId, setExpandedOrgId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [usage, setUsage] = useState<Record<string, number>>({});
@@ -1027,23 +1098,34 @@ function ApiClientsTab() {
     }
   };
 
+  // STEP 36g: the client's Owner and a free start, through admin_create_api_client
   const handleCreateOrg = async () => {
-    if (!newOrgName.trim() || !newOrgEmail.trim()) {
-      toast.error("Client name and contact email are required");
+    const name = newOrgName.trim();
+    const ownerEmail = newOrgEmail.trim().toLowerCase();
+    if (!name || !ownerEmail) {
+      toast.error("The client's name and its Owner's email are required");
+      return;
+    }
+    if (!EMAIL_RE.test(ownerEmail)) {
+      toast.error("Enter a valid email address for the client's Owner");
+      return;
+    }
+    const dateProblem = freeUntilProblem(newFreeUntil);
+    if (dateProblem) {
+      toast.error(dateProblem);
       return;
     }
     setCreatingOrg(true);
     try {
-      const { data: auth } = await supabase.auth.getUser();
-      if (!auth.user) throw new Error("Not authenticated");
-      await createApiOnlyOrg({
-        name: newOrgName.trim(),
-        contactEmail: newOrgEmail.trim(),
-        adminUid: auth.user.id,
-      });
-      toast.success(`"${newOrgName}" created — API access is enabled by default`);
+      const paidUntil = endOfLagosDay(newFreeUntil);
+      await createApiClient({ name, ownerEmail, paidUntil });
+      toast.success(
+        `"${name}" created on the API-only plan, free until ${fmtDay(paidUntil)}. ` +
+        `Owner invite waiting for ${ownerEmail}: tell them to sign up or sign in at pharmaguardng.vercel.app with this email.`
+      );
       setNewOrgName("");
       setNewOrgEmail("");
+      setNewFreeUntil(daysFromToday(30));
       setShowNewOrgForm(false);
       fetchOrgs();
     } catch (e: unknown) {
@@ -1070,6 +1152,68 @@ function ApiClientsTab() {
     }
   };
 
+  // STEP 36g: hand an API client over to its own Owner (or change the email of a
+  // waiting invite): admin_invite_api_owner, then the free start's end date.
+  const openHandover = (org: ApiClientOrg) => {
+    setHandoverOrg(org);
+    setHandoverEmail(org.owner.state === "invited" ? org.owner.email : "");
+    const exp = org.subscriptionExpiresAt ? new Date(org.subscriptionExpiresAt) : null;
+    setHandoverUntil(exp && exp.getTime() > Date.now() ? lagosDay(exp) : daysFromToday(30));
+  };
+
+  const submitHandover = async () => {
+    const org = handoverOrg;
+    if (!org) return;
+    const ownerEmail = handoverEmail.trim().toLowerCase();
+    if (!EMAIL_RE.test(ownerEmail)) {
+      toast.error("Enter a valid email address for the client's Owner");
+      return;
+    }
+    // the free start only applies on the API-only plan (on Free, the Owner subscribes)
+    const setsDate = org.subscriptionTier === "api_only";
+    if (setsDate) {
+      const dateProblem = freeUntilProblem(handoverUntil);
+      if (dateProblem) {
+        toast.error(dateProblem);
+        return;
+      }
+    }
+    setHandingOver(true);
+    try {
+      try {
+        await inviteApiClientOwner(org.id, ownerEmail);
+      } catch (e: unknown) {
+        toast.error("Could not send the Owner invite: " + (e instanceof Error ? e.message : String(e)));
+        return;
+      }
+      let dateText = "";
+      if (setsDate) {
+        // the date shown when the dialog opened was the current end date: if it was
+        // left as it is, the current end date (and time) stays exactly as it is
+        const exp = org.subscriptionExpiresAt ? new Date(org.subscriptionExpiresAt) : null;
+        const unchanged = !!exp && exp.getTime() > Date.now() && lagosDay(exp) === handoverUntil;
+        const paidUntil = unchanged ? exp!.toISOString() : endOfLagosDay(handoverUntil);
+        try {
+          if (!unchanged) await setApiClientPaidUntil(org.id, paidUntil);
+          dateText = ` Free until ${fmtDay(paidUntil)}.`;
+        } catch (e: unknown) {
+          toast.error(
+            "The Owner invite was sent, but the free-until date could not be saved: " +
+            (e instanceof Error ? e.message : String(e)) + ". Set it in the Pharmacies tab (Expires)."
+          );
+        }
+      }
+      toast.success(
+        `Owner invite for "${org.name}" waiting for ${ownerEmail}.${dateText} ` +
+        `Tell them to sign up or sign in at pharmaguardng.vercel.app with this email.`
+      );
+      setHandoverOrg(null);
+      fetchOrgs();
+    } finally {
+      setHandingOver(false);
+    }
+  };
+
   const toggleAccess = async (org: ApiClientOrg) => {
     setTogglingId(org.id);
     try {
@@ -1090,10 +1234,12 @@ function ApiClientsTab() {
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-semibold">API Clients</h2>
+          {/* STEP 36g: API clients now have their own Owner login */}
           <p className="text-sm text-muted-foreground">
-            Standalone B2B API access — hospitals, chains, and developers who use the API only.
-            They never log into the pharmacy app. Pharmacies whose plan includes API access
-            can be given keys here too.
+            Pharmacies that use PharmaGuard through the API. Each gets its own Owner login
+            (POS, Inventory view only, Poisons Register, Reports, Audit Trail, Settings), pays
+            for the API-only plan by card each month after a free start, and its Owner adds
+            Pharmacists. Pharmacies whose plan includes API access can be given keys here too.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -1111,7 +1257,8 @@ function ApiClientsTab() {
       {showNewOrgForm && (
         <div className="rounded-xl border bg-card p-4 space-y-3">
           <h3 className="text-sm font-medium">New API Client</h3>
-          <div className="grid gap-3 sm:grid-cols-2">
+          {/* STEP 36g: the Owner's email (they get an Owner invite) and a free start */}
+          <div className="grid gap-3 sm:grid-cols-3">
             <div>
               <Label className="text-xs">Client Name</Label>
               <Input
@@ -1122,16 +1269,33 @@ function ApiClientsTab() {
               />
             </div>
             <div>
-              <Label className="text-xs">Contact Email</Label>
+              <Label className="text-xs">Owner's Email</Label>
               <Input
                 type="email"
                 value={newOrgEmail}
                 onChange={(e) => setNewOrgEmail(e.target.value)}
-                placeholder="dev@client.com"
+                placeholder="owner@client.com"
+                className="mt-1"
+              />
+            </div>
+            <div>
+              <Label className="text-xs">Free Until</Label>
+              <Input
+                type="date"
+                value={newFreeUntil}
+                min={daysFromToday(1)}
+                max={lastFreeDay()}
+                onChange={(e) => setNewFreeUntil(e.target.value)}
                 className="mt-1"
               />
             </div>
           </div>
+          <p className="text-xs text-muted-foreground">
+            The client starts on the API-only plan with API access on, free until the end of
+            that day (Lagos time); after that its Owner pays by card each month. The Owner
+            signs up or signs in at pharmaguardng.vercel.app with this exact email, and the
+            pharmacy becomes theirs. No email is sent automatically: let them know.
+          </p>
           <div className="flex items-center gap-2">
             <Button size="sm" onClick={handleCreateOrg} disabled={creatingOrg} className="gap-2">
               <Check className="h-3.5 w-3.5" />
@@ -1192,7 +1356,10 @@ function ApiClientsTab() {
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-medium truncate">{org.name}</span>
-                    <Badge variant="outline" className="text-xs">{org.subscriptionTier}</Badge>
+                    <Badge variant="outline" className="text-xs">{tierLabel(org.subscriptionTier) /* STEP 36g */}</Badge>
+                    {org.isApiClient && org.subscriptionTier !== "api_only" && (
+                      <Badge variant="outline" className="text-xs">API client</Badge>
+                    )}
                   </div>
                   <p className="text-xs text-muted-foreground truncate">{org.email || "No contact email"}</p>
                 </div>
@@ -1221,6 +1388,39 @@ function ApiClientsTab() {
                   </Button>
                 </div>
               </div>
+              {/* STEP 36g: the API client's plan and who it belongs to */}
+              {org.isApiClient && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-3 -mt-1 text-xs">
+                  <span className="text-muted-foreground">{apiClientPlanText(org)}</span>
+                  {org.owner.state === "handed_over" && (
+                    <span className="inline-flex items-center gap-1.5 text-emerald-400">
+                      <UserCheck className="h-3.5 w-3.5" />
+                      Handed over{org.owner.email ? ` to ${org.owner.email}` : ""}
+                    </span>
+                  )}
+                  {org.owner.state === "invited" && (
+                    <span className="inline-flex flex-wrap items-center gap-2 text-amber-400">
+                      <Send className="h-3.5 w-3.5" />
+                      Owner invite waiting for {org.owner.email} (since {fmtDay(org.owner.invitedAt)})
+                      <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => openHandover(org)}>
+                        Change email
+                      </Button>
+                    </span>
+                  )}
+                  {org.owner.state === "pharmaguard" && (
+                    <span className="inline-flex flex-wrap items-center gap-2 text-muted-foreground">
+                      Not handed over yet: run by PharmaGuard
+                      <Button size="sm" variant="outline" className="h-7 gap-1.5 text-xs" onClick={() => openHandover(org)}>
+                        <UserCheck className="h-3.5 w-3.5" />
+                        Hand over
+                      </Button>
+                    </span>
+                  )}
+                  {org.owner.state === "unknown" && (
+                    <span className="text-red-400">Could not load who this client belongs to (press Refresh)</span>
+                  )}
+                </div>
+              )}
               <div className="flex items-center justify-between px-4 pb-3 -mt-1">
                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
                   <span>
@@ -1279,6 +1479,66 @@ function ApiClientsTab() {
           ))}
         </div>
       )}
+
+      {/* STEP 36g: hand an API client over to its own Owner */}
+      <Dialog open={!!handoverOrg} onOpenChange={(o) => { if (!o && !handingOver) setHandoverOrg(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {handoverOrg?.owner.state === "invited" ? "Change the Owner's email" : "Hand over"} "{handoverOrg?.name}"
+            </DialogTitle>
+            <DialogDescription>
+              The Owner signs up or signs in at pharmaguardng.vercel.app with this exact email,
+              and the pharmacy becomes theirs: they manage its plan, card and Pharmacists. Until
+              then it stays with PharmaGuard. A waiting invite to another email is withdrawn.
+              No email is sent automatically: let them know.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div>
+              <Label className="text-xs">Owner's Email</Label>
+              <Input
+                type="email"
+                value={handoverEmail}
+                onChange={(e) => setHandoverEmail(e.target.value)}
+                placeholder="owner@client.com"
+                className="mt-1"
+              />
+            </div>
+            {handoverOrg?.subscriptionTier === "api_only" ? (
+              <div>
+                <Label className="text-xs">Free Until</Label>
+                <Input
+                  type="date"
+                  value={handoverUntil}
+                  min={daysFromToday(1)}
+                  max={lastFreeDay()}
+                  onChange={(e) => setHandoverUntil(e.target.value)}
+                  className="mt-1"
+                />
+                <p className="text-xs text-muted-foreground mt-1">
+                  The API-only plan stays free until the end of this day (Lagos time); after
+                  that the Owner pays by card each month.
+                </p>
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                This client is on Free: after taking over, its Owner subscribes to the API-only
+                plan in Settings &gt; Plan &amp; Billing.
+              </p>
+            )}
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="ghost" size="sm" disabled={handingOver} onClick={() => setHandoverOrg(null)}>
+              Cancel
+            </Button>
+            <Button size="sm" className="gap-1.5" disabled={handingOver} onClick={submitHandover}>
+              <Send className="h-3.5 w-3.5" />
+              {handingOver ? "Sending…" : "Send Owner invite"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
