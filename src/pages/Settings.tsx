@@ -495,10 +495,10 @@ function usePaystack() {
   }, []);
 }
 
-const TIER_LABEL: Record<string, string> = { free: "Free", basic: "Basic", pro: "Pro" };
+const TIER_LABEL: Record<string, string> = { free: "Free", basic: "Basic", pro: "Pro", api_only: "API-only" }; // STEP 36f: + api_only
 const UPGRADE_ORDER = ["free", "basic", "pro"];
 
-type PlanRow = { tier: string; display_name: string; price_monthly: number };
+type PlanRow = { tier: string; display_name: string; price_monthly: number; seat_price_monthly?: number | null }; // STEP 36f: + seat price
 
 // ── Plan & Billing Tab ─────────────────────────────────────────────────────────
 function BillingTab({ organizationName }: { organizationName: string }) {
@@ -510,6 +510,8 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   // The grace-period banner and "Retry payment" use it, so they never ask to
   // pay for "Free" even if the app has already fallen back to Free features.
   const paidTier = user?.subscriptionTier ?? "free";
+  // STEP 36f: an API client pays for the API-only plan only (no Basic / Pro)
+  const isApiClient = user?.isApiClient === true;
   const [plans, setPlans] = useState<PlanRow[]>([]);
   const [loadingPlans, setLoadingPlans] = useState(true);
   const [upgradingTier, setUpgradingTier] = useState<string | null>(null);
@@ -522,7 +524,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
 
   useEffect(() => {
     (supabase.from as any)("plan_config")
-      .select("tier, display_name, price_monthly")
+      .select("tier, display_name, price_monthly, seat_price_monthly") // STEP 36f: + seat price
       .order("price_monthly")
       .then(({ data }: any) => { if (data) setPlans(data); setLoadingPlans(false); });
   }, []);
@@ -652,7 +654,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   const cancelled = plan.cancelAtPeriodEnd;
   const paidUntil = user?.subscriptionExpiresAt ? new Date(user.subscriptionExpiresAt) : null;
   const paidTimeLeft = !!paidUntil && paidUntil.getTime() > Date.now();
-  const isPaidPlan = paidTier === "basic" || paidTier === "pro";
+  const isPaidPlan = paidTier === "basic" || paidTier === "pro" || paidTier === "api_only"; // STEP 36f: + api_only
   const showsPaidPlan = isPaidPlan && currentTier === paidTier; // the card shows the paid plan, not Free
   const showCancel = showsPaidPlan && !!paidUntil && !cancelled && (paidTimeLeft || inGrace);
   const showKeep = showsPaidPlan && cancelled && paidTimeLeft;
@@ -695,10 +697,17 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   };
 
   const currentPlanRow = plans.find((p) => p.tier === currentTier);
-  const upgradableTiers = plans
-    .filter((p) => UPGRADE_ORDER.indexOf(p.tier) > UPGRADE_ORDER.indexOf(currentTier))
-    .filter((p) => p.tier !== "api_only")
-    .sort((a, b) => UPGRADE_ORDER.indexOf(a.tier) - UPGRADE_ORDER.indexOf(b.tier));
+  // STEP 36f: an API client is offered the API-only plan only, and only when it
+  // is not on it (e.g. moved to Free for not paying); other pharmacies never see it
+  const upgradableTiers = isApiClient
+    ? plans.filter((p) => p.tier === "api_only" && currentTier !== "api_only")
+    : plans
+        .filter((p) => UPGRADE_ORDER.indexOf(p.tier) > UPGRADE_ORDER.indexOf(currentTier))
+        .filter((p) => p.tier !== "api_only")
+        .sort((a, b) => UPGRADE_ORDER.indexOf(a.tier) - UPGRADE_ORDER.indexOf(b.tier));
+  const apiPlanRow = plans.find((p) => p.tier === "api_only"); // STEP 36f
+  // STEP 36f: what the Cancel box says will switch off (an API client has no Cashiers)
+  const offText = isApiClient ? "the API and paid features switch off, and your Pharmacists are suspended" : "paid features switch off, and your Pharmacists and Cashiers are suspended";
 
   return (
     <div className="space-y-4">
@@ -720,7 +729,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
               {" "}Retry charges your saved card for this month's bill (plan + any extra staff seats), or pay with another card.
             </p>
           </div>
-          {(paidTier === "basic" || paidTier === "pro") && (
+          {(paidTier === "basic" || paidTier === "pro" || paidTier === "api_only") && ( /* STEP 36f: + api_only */
             <div className="flex shrink-0 flex-wrap gap-2">
               <Button
                 size="sm"
@@ -751,7 +760,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
           </div>
           <div className="flex items-center gap-2 pt-1">
             <span className="text-xl font-bold">{currentPlanRow?.display_name ?? TIER_LABEL[currentTier] ?? currentTier}</span>
-            <Badge variant="outline" className="capitalize">{currentTier}</Badge>
+            <Badge variant="outline" className="capitalize">{currentTier === "api_only" ? "API only" : currentTier /* STEP 36f */}</Badge>
           </div>
           {currentTier !== "free" && user?.subscriptionExpiresAt && (
             <p className="text-xs text-muted-foreground">
@@ -761,7 +770,11 @@ function BillingTab({ organizationName }: { organizationName: string }) {
             </p>
           )}
           {currentTier === "free" && (
-            <p className="text-xs text-muted-foreground">No active subscription — upgrade below to unlock more features.</p>
+            <p className="text-xs text-muted-foreground">
+              {isApiClient /* STEP 36f */
+                ? "No active subscription — the API is switched off. Subscribe below to switch it back on."
+                : "No active subscription — upgrade below to unlock more features."}
+            </p>
           )}
           {/* STEP 35e: Cancel subscription / Keep my plan */}
           {(showCancel || showKeep) && (
@@ -783,7 +796,12 @@ function BillingTab({ organizationName }: { organizationName: string }) {
       {loadingPlans ? (
         <p className="text-sm text-muted-foreground py-6 text-center">Loading plans…</p>
       ) : upgradableTiers.length === 0 ? (
-        <p className="text-sm text-muted-foreground py-6 text-center">You're on the highest available plan.</p>
+        <p className="text-sm text-muted-foreground py-6 text-center">
+          {isApiClient && currentTier === "api_only" /* STEP 36f */
+            ? `Your API-only plan includes ${plan.staffLimit === -1 ? "unlimited" : plan.staffLimit} Pharmacist${plan.staffLimit === 1 ? "" : "s"}`
+              + (apiPlanRow?.seat_price_monthly ? `; each extra Pharmacist is ₦${Number(apiPlanRow.seat_price_monthly).toLocaleString()}/month (add them in the Team tab).` : ".")
+            : "You're on the highest available plan."}
+        </p>
       ) : (
         <div className="grid gap-4 sm:grid-cols-2">
           {upgradableTiers.map((p) => (
@@ -791,7 +809,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
               <CardContent className="p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="font-semibold">{p.display_name}</h3>
-                  <Badge variant="outline" className="capitalize">{p.tier}</Badge>
+                  <Badge variant="outline" className="capitalize">{p.tier === "api_only" ? "API only" : p.tier /* STEP 36f */}</Badge>
                 </div>
                 <div>
                   <span className="text-2xl font-bold">₦{Number(p.price_monthly).toLocaleString()}</span>
@@ -803,7 +821,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
                   disabled={upgradingTier === p.tier}
                 >
                   <Zap className="h-4 w-4" />
-                  {upgradingTier === p.tier ? "Processing…" : `Upgrade to ${p.display_name}`}
+                  {upgradingTier === p.tier ? "Processing…" : p.tier === "api_only" ? `Subscribe to ${p.display_name}` : `Upgrade to ${p.display_name}` /* STEP 36f */}
                 </Button>
               </CardContent>
             </Card>
@@ -826,8 +844,8 @@ function BillingTab({ organizationName }: { organizationName: string }) {
             </AlertDialogTitle>
             <AlertDialogDescription>
               {inGrace
-                ? "No paid time is left, so your pharmacy moves to the Free plan now: paid features switch off, and your Pharmacists and Cashiers are suspended (their records are kept, and you can reactivate them if you upgrade again)."
-                : `Your ${paidLabel} plan stays until ${paidUntilText}, and nothing more will be charged. After that date your pharmacy moves to the Free plan: paid features switch off, and your Pharmacists and Cashiers are suspended (their records are kept, and you can reactivate them if you upgrade again). You can undo this at any time before ${paidUntilText}. Your saved card stays on file but will not be charged.`}
+                ? `No paid time is left, so your pharmacy moves to the Free plan now: ${offText} (their records are kept, and you can reactivate them if you upgrade again).` /* STEP 36f: offText */
+                : `Your ${paidLabel} plan stays until ${paidUntilText}, and nothing more will be charged. After that date your pharmacy moves to the Free plan: ${offText} (their records are kept, and you can reactivate them if you upgrade again). You can undo this at any time before ${paidUntilText}. Your saved card stays on file but will not be charged.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -877,6 +895,9 @@ function paymentStatusColor(status: string) {
 function TeamTab({ organizationName }: { organizationName: string }) {
   const user = useStore((s) => s.user);
   const organizationId = user?.organizationId ?? "";
+  // STEP 36f: an API client has Pharmacists only (the database refuses Cashiers there)
+  const isApiClient = user?.isApiClient === true;
+  const includedStaff = usePlan().staffLimit;
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
   const [inviteEmail, setInviteEmail] = useState("");
@@ -991,7 +1012,7 @@ function TeamTab({ organizationName }: { organizationName: string }) {
           body: JSON.stringify({
             org_id: organizationId,
             invitee_email: inviteEmail.trim().toLowerCase(),
-            role: inviteRole,
+            role: isApiClient ? "Pharmacist" : inviteRole, // STEP 36f
             owner_user_id: session.user.id,
           }),
         }
@@ -1118,7 +1139,9 @@ function TeamTab({ organizationName }: { organizationName: string }) {
               Add a Staff Seat
             </h3>
             <p className="text-sm text-muted-foreground mt-1">
-              A seat fee applies per staff member. You'll be charged immediately if a saved card is on file, otherwise you'll complete payment via Paystack.
+              {isApiClient /* STEP 36f */
+                ? `This pharmacy uses PharmaGuard through the API, so its staff are Pharmacists only: they sign Poisons Register entries sent through the API with their PIN. Your plan includes ${includedStaff === -1 ? "unlimited" : includedStaff}; each extra Pharmacist has a monthly seat fee, charged to your saved card or paid via Paystack.`
+                : "A seat fee applies per staff member. You'll be charged immediately if a saved card is on file, otherwise you'll complete payment via Paystack."}
             </p>
           </div>
           <div className="flex flex-col sm:flex-row gap-3">
@@ -1134,7 +1157,7 @@ function TeamTab({ organizationName }: { organizationName: string }) {
               <SelectTrigger className="w-full sm:w-[140px]"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="Pharmacist">Pharmacist</SelectItem>
-                <SelectItem value="Cashier">Cashier</SelectItem>
+                {!isApiClient && <SelectItem value="Cashier">Cashier</SelectItem> /* STEP 36f */}
               </SelectContent>
             </Select>
             <Button onClick={addSeat} disabled={inviting || !organizationId} className="gap-2">
