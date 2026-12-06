@@ -92,6 +92,9 @@ export type User = {
   gracePeriodStartedAt?: string | null;
   // STEP 35e: the Owner cancelled; the plan stays until subscriptionExpiresAt
   cancelAtPeriodEnd?: boolean;
+  // STEP 36f: an API client (uses PharmaGuard through the API): limited pages,
+  // Pharmacists only, products view only, pays for the API-only plan only
+  isApiClient?: boolean;
 };
 
 export type PlanConfig = {
@@ -1043,7 +1046,7 @@ export const store = {
         supabase.from("sales").select(SALES_SELECT).eq("organization_id", orgId).gte("created_at", cutoff).order("created_at", { ascending: false }),
         supabase.from("products_safe_view").select("*").eq("organization_id", orgId).range(0, 4999),
         (supabase.from as any)("organizations")
-          .select("subscription_tier, subscription_expires_at, billing_status, grace_period_started_at, cancel_at_period_end, name, address, phone, email, logo, premise_license, owner_name, owner_photo") // STEP 35e: cancel_at_period_end
+          .select("subscription_tier, subscription_expires_at, billing_status, grace_period_started_at, cancel_at_period_end, is_api_client, name, address, phone, email, logo, premise_license, owner_name, owner_photo") // STEP 35e: cancel_at_period_end; STEP 36f: is_api_client
           .eq("id", orgId).maybeSingle(),
         fetchMargins(cutoff),
       ]);
@@ -1076,12 +1079,14 @@ export const store = {
           const newBillingStatus = orgR.data.billing_status ?? "active";
           const newGraceStarted = orgR.data.grace_period_started_at ?? null;
           const newCancel = orgR.data.cancel_at_period_end === true; // STEP 35e
+          const newApiClient = orgR.data.is_api_client === true || newTier === "api_only"; // STEP 36f
           if (
             db.user.subscriptionTier !== newTier ||
             db.user.subscriptionExpiresAt !== newExpiry ||
             db.user.billingStatus !== newBillingStatus ||
             db.user.gracePeriodStartedAt !== newGraceStarted ||
-            (db.user.cancelAtPeriodEnd ?? false) !== newCancel
+            (db.user.cancelAtPeriodEnd ?? false) !== newCancel ||
+            (db.user.isApiClient ?? false) !== newApiClient
           ) {
             db.user = {
               ...db.user,
@@ -1090,6 +1095,7 @@ export const store = {
               billingStatus: newBillingStatus,
               gracePeriodStartedAt: newGraceStarted,
               cancelAtPeriodEnd: newCancel,
+              isApiClient: newApiClient, // STEP 36f
             };
             changed = true;
           }
@@ -1235,7 +1241,7 @@ export const store = {
         (supabase.from as any)("controlled_dispense").select("*").eq("organization_id", orgId).order("at", { ascending: false }),
         (supabase.from as any)("audit_logs").select("*").eq("organization_id", orgId).order("at", { ascending: false }).limit(500),
         supabase.from("profiles").select("*").eq("id", uid).maybeSingle(),
-        (supabase.from as any)("organizations").select("subscription_tier, subscription_expires_at, billing_status, grace_period_started_at, cancel_at_period_end, name, address, phone, email, logo, premise_license, owner_name, owner_photo").eq("id", orgId).maybeSingle(), // STEP 35e: cancel_at_period_end
+        (supabase.from as any)("organizations").select("subscription_tier, subscription_expires_at, billing_status, grace_period_started_at, cancel_at_period_end, is_api_client, name, address, phone, email, logo, premise_license, owner_name, owner_photo").eq("id", orgId).maybeSingle(), // STEP 35e: cancel_at_period_end; STEP 36f: is_api_client
         (supabase.from as any)("plan_config").select("*"),
         fetchMargins(cutoff),
       ]);
@@ -1277,6 +1283,7 @@ export const store = {
         billingStatus: orgBillingStatus,
         gracePeriodStartedAt: orgGraceStarted,
         cancelAtPeriodEnd: (orgR as any)?.data?.cancel_at_period_end === true, // STEP 35e
+        isApiClient: (orgR as any)?.data?.is_api_client === true || orgTier === "api_only", // STEP 36f
       };
 
       const plans: any[] = (planR as any)?.data || [];
@@ -1773,5 +1780,6 @@ export function usePlan() {
     billingStatus: user?.billingStatus ?? "active",
     gracePeriodStartedAt: user?.gracePeriodStartedAt ?? null,
     cancelAtPeriodEnd: user?.cancelAtPeriodEnd ?? false, // STEP 35e
+    isApiClient: user?.isApiClient ?? false, // STEP 36f
   };
 }
