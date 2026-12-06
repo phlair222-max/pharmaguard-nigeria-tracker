@@ -35,9 +35,23 @@ const ROLE_PAGE_ACCESS: Record<Role, PageKey[]> = {
   ],
 };
 
-export function canAccessPage(role: Role | null | undefined, page: PageKey): boolean {
+// STEP 36f: an API client (a pharmacy that uses PharmaGuard through the API:
+// organizations.is_api_client) sees only these pages, whatever the role:
+// the till, the product list (view only), the Poisons Register, Reports, the
+// Audit Trail (Owner only, as everywhere) and Settings. Dashboard, Sales
+// History, Suppliers and AI Forecast are not shown to them. Its people land
+// on API_CLIENT_HOME instead of the Dashboard.
+const API_CLIENT_PAGES: PageKey[] = ["pos", "inventory", "poisons", "reports", "audit", "settings"];
+export const API_CLIENT_HOME = "/pos";
+
+export function isApiClientPage(page: PageKey): boolean {
+  return API_CLIENT_PAGES.includes(page);
+}
+
+export function canAccessPage(role: Role | null | undefined, page: PageKey, isApiClient = false): boolean {
   if (!role) return false;
-  return ROLE_PAGE_ACCESS[role]?.includes(page) ?? false;
+  if (!(ROLE_PAGE_ACCESS[role]?.includes(page) ?? false)) return false;
+  return !isApiClient || isApiClientPage(page); // STEP 36f
 }
 
 // Legacy accounts (pre-multi-tenant) may have user.role === "Admin" with no
@@ -78,6 +92,9 @@ export function canAddRegisterEntry(role: Role | null | undefined): boolean {
 
 // STEP 33b: who may add or change products. Must match the database rules
 // products_insert and products_update (the Owner and Pharmacists).
-export function canEditProducts(role: Role | null | undefined): boolean {
+// STEP 36f: nobody, in an API client: its products are managed through the
+// API (Step 36b added the same condition to those database rules).
+export function canEditProducts(role: Role | null | undefined, isApiClient = false): boolean {
+  if (isApiClient) return false;
   return role === "Owner" || role === "Pharmacist";
 }
