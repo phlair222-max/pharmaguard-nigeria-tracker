@@ -19,6 +19,12 @@
 // STEP 30f: two new permissions, margins:read and margins:write, decide
 // whether a key may see cost prices / profit or set cost prices. They are
 // never given unless the admin ticks them.
+// STEP 36g: since Steps 36b-36f an API client is a pharmacy that uses
+// PharmaGuard through the API (organizations.is_api_client). It gets its own
+// Owner login (invited from the Admin page, see createApiClient and
+// inviteApiClientOwner), pays for the API-only plan by card each month, and
+// its Owner adds Pharmacists. The notes above about API clients never
+// logging in describe how it worked before Step 36.
 // =====================================================================
 
 import { supabase } from "@/integrations/supabase/client";
@@ -101,45 +107,123 @@ export interface ApiClientOrg {
   status:            string;
   createdAt:         string;
   apiMonthlyQuota:   number;
+  // STEP 36g
+  isApiClient:           boolean;        // an API client, not a pharmacy that was given API access
+  subscriptionExpiresAt: string | null;  // paid (or free) until
+  billingStatus:         string | null;
+  cancelAtPeriodEnd:     boolean;
+  owner:                 ApiClientOwner;
 }
 
-// ── Create API-only client org (Platform Admin only) ───────────────────────────
-// owner_id is NOT NULL on organizations, but API clients never log in.
-// The platform admin's own uid is used as a nominal owner — satisfies the
-// constraint without implying a real pharmacy-app login will ever happen.
+// STEP 36g: who an API client belongs to.
+//   handed_over   its own Owner has signed in and taken it over
+//   invited       an Owner invite is waiting for this email
+//   pharmaguard   still run by PharmaGuard: no Owner of its own, no invite waiting
+//   not_api_client  a pharmacy that was given API access (it has its own Owner)
+//   unknown       the Owner invites could not be loaded
+export type ApiClientOwner =
+  | { state: "handed_over"; email: string | null }
+  | { state: "invited"; email: string; invitedAt: string }
+  | { state: "pharmaguard" }
+  | { state: "not_api_client" }
+  | { state: "unknown" };
 
-export async function createApiOnlyOrg(params: {
-  name:         string;
-  contactEmail: string;
-  adminUid:     string;
+// ── Create an API client (Platform Admin only) ─────────────────────────────────
+// STEP 36g: replaces createApiOnlyOrg, which inserted the pharmacy directly:
+// no Owner invite, not marked as an API client, and no end date to its plan.
+// The database function admin_create_api_client (Step 36c) checks the name,
+// the Owner's email (not a platform admin, not already in another pharmacy)
+// and the free start (in the future, at most one year), then creates the
+// pharmacy on the API-only plan with API access on and paid until the end of
+// the free start, plus the Owner invite, and writes the audit trail. Until the
+// Owner signs in, the admin account is the pharmacy's nominal owner.
+
+export async function createApiClient(params: {
+  name:       string;
+  ownerEmail: string;
+  paidUntil:  string;   // ISO time: the end of the free start
 }): Promise<string> {
-  const { data, error } = await (supabase.from as any)("organizations")
-    .insert({
-      name:               params.name,
-      email:              params.contactEmail,
-      owner_id:           params.adminUid,
-      subscription_tier:  "api_only",
-      status:             "active",
-      api_access_enabled: true,
-    })
-    .select("id")
-    .single();
+  const { data, error } = await (supabase.rpc as any)("admin_create_api_client", {
+    p_name:        params.name,
+    p_owner_email: params.ownerEmail,
+    p_paid_until:  params.paidUntil,
+  });
 
   if (error) throw new Error(error.message);
-  return data.id;
+  return data as string;
+}
+
+// ── Invite an API client's Owner (Platform Admin only) ─────────────────────────
+// STEP 36g: for an API client still run by PharmaGuard (like Sola, set up before
+// Step 36c) or whose invite went to the wrong email. admin_invite_api_owner
+// (Step 36c) withdraws a waiting Owner invite, creates the new one, makes this
+// email the client's contact email and writes the audit trail.
+
+export async function inviteApiClientOwner(orgId: string, ownerEmail: string): Promise<void> {
+  const { error } = await (supabase.rpc as any)("admin_invite_api_owner", {
+    p_org_id:      orgId,
+    p_owner_email: ownerEmail,
+  });
+
+  if (error) throw new Error(error.message);
+}
+
+// ── Set the date an API client's plan is paid (or free) until (Platform Admin only) ──
+// STEP 36g: used by "Hand over" for the free start. The same change the
+// Expires date on the Pharmacies tab makes. After this date the monthly card
+// billing applies (renew-subscriptions).
+
+export async function setApiClientPaidUntil(orgId: string, paidUntil: string): Promise<void> {
+  const { error } = await (supabase.from as any)("organizations")
+    .update({ subscription_expires_at: paidUntil })
+    .eq("id", orgId);
+
+  if (error) throw new Error(error.message);
 }
 
 // ── List all API client orgs (api_only tier, or any org with the add-on flag on) ──
+// STEP 36g: also every API client (is_api_client), so one that moved to the
+// Free plan and had its access switched off still appears, with its plan's
+// end date, billing state and who it belongs to (from its Owner memberships).
 
 export async function listApiClientOrgs(): Promise<ApiClientOrg[]> {
   const { data, error } = await (supabase.from as any)("organizations")
-    .select("id, name, email, subscription_tier, api_access_enabled, status, created_at, api_monthly_quota")
-    .or("subscription_tier.eq.api_only,api_access_enabled.eq.true")
+    .select("id, name, email, subscription_tier, api_access_enabled, status, created_at, api_monthly_quota, is_api_client, subscription_expires_at, billing_status, cancel_at_period_end")
+    .or("subscription_tier.eq.api_only,api_access_enabled.eq.true,is_api_client.eq.true")
     .order("created_at", { ascending: false });
 
   if (error) throw new Error(error.message);
 
-  return (data ?? []).map((r: any) => ({
+  const rows: any[] = data ?? [];
+  const isClient = (r: any) => r.is_api_client === true || r.subscription_tier === "api_only";
+
+  // STEP 36g: Owner memberships of the API clients: an active one means the
+  // client's Owner has taken it over; an invited one (no account yet) means an
+  // invite is waiting. If they cannot be read, the list still loads.
+  const clientIds = rows.filter(isClient).map((r) => r.id);
+  let owners: any[] | null = [];
+  if (clientIds.length > 0) {
+    const { data: m, error: mErr } = await (supabase.from as any)("memberships")
+      .select("organization_id, user_id, status, invited_email, created_at")
+      .in("organization_id", clientIds)
+      .eq("role", "Owner")
+      .in("status", ["active", "invited"]);
+    owners = mErr ? null : (m ?? []);
+  }
+  const ownerOf = (r: any): ApiClientOwner => {
+    if (!isClient(r)) return { state: "not_api_client" };
+    if (owners === null) return { state: "unknown" };
+    const mine = owners.filter((m) => m.organization_id === r.id);
+    const active = mine.find((m) => m.status === "active" && m.user_id);
+    if (active) return { state: "handed_over", email: active.invited_email ?? null };
+    const waiting = mine
+      .filter((m) => m.status === "invited" && !m.user_id && m.invited_email)
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))[0];
+    if (waiting) return { state: "invited", email: waiting.invited_email, invitedAt: waiting.created_at };
+    return { state: "pharmaguard" };
+  };
+
+  return rows.map((r: any) => ({
     id:               r.id,
     name:             r.name,
     email:            r.email,
@@ -148,6 +232,11 @@ export async function listApiClientOrgs(): Promise<ApiClientOrg[]> {
     status:           r.status,
     createdAt:        r.created_at,
     apiMonthlyQuota:  r.api_monthly_quota ?? 500,
+    isApiClient:           isClient(r),
+    subscriptionExpiresAt: r.subscription_expires_at ?? null,
+    billingStatus:         r.billing_status ?? null,
+    cancelAtPeriodEnd:     r.cancel_at_period_end === true,
+    owner:                 ownerOf(r),
   }));
 }
 
@@ -223,6 +312,7 @@ export async function setOrgQuota(orgId: string, quota: number): Promise<void> {
 // ── Toggle org API access (Platform Admin only) ───────────────────────────────
 // Used both to provision api_only clients and to grant the Pro add-on to
 // an existing pharmacy org, should that model ever be used.
+// (STEP 36g: a new API client already has access on; see createApiClient.)
 
 export async function setOrgApiAccess(orgId: string, enabled: boolean): Promise<void> {
   const { error } = await (supabase.from as any)("organizations")
