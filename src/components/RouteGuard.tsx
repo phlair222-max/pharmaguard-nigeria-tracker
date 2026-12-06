@@ -1,8 +1,9 @@
 // src/components/RouteGuard.tsx
 // Wraps a route element. Blocks it for real — unlike the sidebar, which
 // only hides the link, this stops direct URL navigation too.
+import { Navigate } from "react-router-dom"; // STEP 36f
 import { useStore } from "@/lib/store";
-import { canAccessPage, resolveEffectiveRole, type PageKey } from "@/lib/permissions";
+import { canAccessPage, resolveEffectiveRole, isApiClientPage, API_CLIENT_HOME, type PageKey } from "@/lib/permissions";
 import { ShieldCheck, Loader2 } from "lucide-react";
 
 export default function RouteGuard({ page, children }: { page: PageKey; children: JSX.Element }) {
@@ -27,7 +28,14 @@ export default function RouteGuard({ page, children }: { page: PageKey; children
     );
   }
 
-  if (!canAccessPage(role, page)) {
+  // STEP 36f: a page this role may open, but an API client's people do not
+  // see (e.g. Suppliers, AI Forecast): go to their home page instead
+  const isApiClient = user?.isApiClient === true;
+  if (isApiClient && canAccessPage(role, page) && !canAccessPage(role, page, true)) {
+    return <Navigate to={API_CLIENT_HOME} replace />;
+  }
+
+  if (!canAccessPage(role, page, isApiClient)) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3 text-muted-foreground">
         <ShieldCheck className="h-12 w-12 opacity-30" />
@@ -38,5 +46,15 @@ export default function RouteGuard({ page, children }: { page: PageKey; children
       </div>
     );
   }
+  return children;
+}
+
+// STEP 36f: for pages every role may open (Dashboard, Sales History), which
+// have no RouteGuard: an API client's people are sent to their home page.
+// For every other pharmacy this renders the page exactly as before (it does
+// not wait for the role check).
+export function ApiClientPageGate({ page, children }: { page: PageKey; children: JSX.Element }) {
+  const isApiClient = useStore((s) => s.user?.isApiClient === true);
+  if (isApiClient && !isApiClientPage(page)) return <Navigate to={API_CLIENT_HOME} replace />;
   return children;
 }
