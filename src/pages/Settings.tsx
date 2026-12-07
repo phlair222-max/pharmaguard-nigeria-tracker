@@ -835,7 +835,9 @@ function BillingTab({ organizationName }: { organizationName: string }) {
           {showCardOnFile && savedCard && (
             <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <CreditCard className="h-3.5 w-3.5 shrink-0" />
-              {cancelled ? `Saved card: ${cardName(savedCard)} (it will not be charged)` : `Renewals are charged to ${cardName(savedCard)}`}
+              {cancelled ? `Saved card: ${cardName(savedCard)} (it will not be charged)`
+                : paidUntil ? `Renewals are charged to ${cardName(savedCard)}`
+                : `Saved card: ${cardName(savedCard)}. This plan is managed by PharmaGuard NG, so it is not charged automatically.` /* STEP 36j fix: no paid-until date = no renewal */}
             </p>
           )}
           {/* STEP 36j: no card saved: the renewal cannot be charged */}
