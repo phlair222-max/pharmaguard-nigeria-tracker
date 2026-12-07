@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"; // STEP 36j: + useCallback, useEffect, useRef, useState (useLiveRefresh)
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { canSeeMargins } from "@/lib/permissions";
@@ -216,6 +216,9 @@ const KEY = "pharmaguard_db_v3";
 // signs in on this device again. Nothing is ever uploaded under someone else.
 const UNSENT_KEY = "pharmaguard_unsent_v1";
 type Parked = { sales: Sale[]; dispenses: ControlledDispense[] };
+
+// STEP 36j: result of refreshRegister() / refreshAudit() (see below)
+export type RefreshResult = { ok: boolean; error?: { message: string; code?: string } };
 
 function readParked(): Parked {
   const empty: Parked = { sales: [], dispenses: [] };
@@ -1132,6 +1135,76 @@ export const store = {
     }, 30_000);
   },
 
+  // STEP 36j: register entries sent through the API (POST /poison_register)
+  // are written straight into the database by PharmaGuard's server, not
+  // through this app, so the Poisons Register and the Audit Trail showed them
+  // (and the audit entries they make) only after the page was reloaded.
+  // These two read the newest entries again and add any the app does not
+  // have yet. The two pages call them when opened, every 30 seconds while
+  // open and when the window comes back into view (useLiveRefresh, below).
+  // Nothing is removed: entries saved on this device that have not been sent
+  // yet stay, and register entries are never deleted. A full reload (sign-in)
+  // still loads everything, as before.
+  _registerRefresh: null as Promise<RefreshResult> | null,
+  _auditRefresh: null as Promise<RefreshResult> | null,
+
+  refreshRegister(): Promise<RefreshResult> {
+    if (this._registerRefresh) return this._registerRefresh; // one at a time
+    const run = (async (): Promise<RefreshResult> => {
+      try {
+        const orgId = db.user?.organizationId;
+        if (!orgId) return { ok: false, error: { message: "Not signed in" } };
+        // this device's own unsent entries finish uploading first
+        if (this._controlledSync) await this._controlledSync.catch(() => undefined);
+        const { data, error } = await (supabase.from as any)("controlled_dispense")
+          .select("*").eq("organization_id", orgId)
+          .order("at", { ascending: false }).limit(LIVE_REFRESH_ROWS);
+        if (error) return { ok: false, error: { message: error.message, code: error.code } };
+        if (db.user?.organizationId !== orgId) return { ok: true }; // signed out meanwhile: change nothing
+        const merged = mergeNewestById(db.controlledDispense, (data || []).map(rowToControlled), (c) => c.at, Number.POSITIVE_INFINITY);
+        const sig = (list: ControlledDispense[]) => list.map((c) => `${c.id}|${c.syncStatus}|${c.syncError ?? ""}|${c.at}`).join(",");
+        if (sig(merged) !== sig(db.controlledDispense)) {
+          db.controlledDispense = merged;
+          persist(); // saves it and tells every page
+        }
+        return { ok: true };
+      } catch (e: any) {
+        return { ok: false, error: { message: e?.message || "Network error" } };
+      }
+    })();
+    this._registerRefresh = run;
+    void run.then(() => { this._registerRefresh = null; });
+    return run;
+  },
+
+  refreshAudit(): Promise<RefreshResult> {
+    if (this._auditRefresh) return this._auditRefresh; // one at a time
+    const run = (async (): Promise<RefreshResult> => {
+      try {
+        const orgId = db.user?.organizationId;
+        if (!orgId) return { ok: false, error: { message: "Not signed in" } };
+        const { data, error } = await (supabase.from as any)("audit_logs")
+          .select("*").eq("organization_id", orgId)
+          .order("at", { ascending: false }).limit(LIVE_REFRESH_ROWS);
+        if (error) return { ok: false, error: { message: error.message, code: error.code } };
+        if (db.user?.organizationId !== orgId) return { ok: true }; // signed out meanwhile: change nothing
+        // the Audit Trail keeps the newest 500, as at sign-in
+        const merged = mergeNewestById(db.audit, (data || []).map(rowToAudit), (a) => a.at, 500);
+        const sig = (list: AuditEntry[]) => list.map((a) => `${a.id}|${a.at}`).join(",");
+        if (sig(merged) !== sig(db.audit)) {
+          db.audit = merged;
+          persist(); // saves it and tells every page
+        }
+        return { ok: true };
+      } catch (e: any) {
+        return { ok: false, error: { message: e?.message || "Network error" } };
+      }
+    })();
+    this._auditRefresh = run;
+    void run.then(() => { this._auditRefresh = null; });
+    return run;
+  },
+
   async hydrateFromSupabase() {
     if (this._hydrating) return;
     this._hydrating = true;
@@ -1457,6 +1530,23 @@ function rowToControlled(r: any): ControlledDispense {
     soldAt: r.sold_at ?? null,                    // STEP 31d
   };
 }
+// STEP 36j: how many of the newest rows each live refresh reads (more than
+// can arrive in 30 seconds; a full reload still loads everything)
+const LIVE_REFRESH_ROWS = 200;
+const LIVE_REFRESH_MS = 30_000;
+
+// STEP 36j: the list the app has, plus the newest rows from the server: a row
+// the app already has is replaced by the server's copy (e.g. now synced), new
+// rows are added, nothing is removed. Newest first, at most `max` rows.
+function mergeNewestById<T extends { id: string }>(current: T[], fromServer: T[], time: (x: T) => string, max: number): T[] {
+  const byId = new Map<string, T>();
+  for (const x of current) byId.set(x.id, x);
+  for (const x of fromServer) byId.set(x.id, x);
+  const ms = (x: T) => { const t = new Date(time(x)).getTime(); return Number.isNaN(t) ? 0 : t; };
+  const list = Array.from(byId.values()).sort((a, b) => ms(b) - ms(a));
+  return Number.isFinite(max) ? list.slice(0, max) : list;
+}
+
 function rowToAudit(r: any): AuditEntry {
   return { id: r.id, user: r.username || "", action: r.action, target: r.target || "", detail: r.detail || undefined, at: r.at };
 }
@@ -1710,6 +1800,70 @@ export function useStore<T>(selector: (db: DB) => T): T {
     () => selector(store.get()),
     () => selector(store.get()),
   );
+}
+
+// STEP 36j: plain words for why something could not be loaded (the Team tab
+// only said "Failed to load team"; in the live test the reason was a sign-in
+// that had expired while the page stayed open).
+export function explainLoadError(err: { message?: string; code?: string } | null | undefined): { text: string; signInExpired: boolean } {
+  const msg = String(err?.message ?? "");
+  const code = String(err?.code ?? "");
+  if (code === "PGRST301" || code === "PGRST303" || /jwt|token.*expired|session.*(expired|missing)|invalid claim|not signed in/i.test(msg)) {
+    return { text: "Your sign-in has expired. Refresh the page to sign in again.", signInExpired: true };
+  }
+  if (/failed to fetch|networkerror|network request failed|load failed|network error/i.test(msg)) {
+    return { text: "No internet connection. Check your connection and try again.", signInExpired: false };
+  }
+  if (code === "57014" || /statement timeout|canceling statement/i.test(msg)) {
+    return { text: "PharmaGuard took too long to answer. Please try again in a moment.", signInExpired: false };
+  }
+  return { text: msg ? `Reason: ${msg}` : "Please try again.", signInExpired: false };
+}
+
+// STEP 36j: keeps a page's list up to date while it is open: reads the newest
+// entries when the page opens, every 30 seconds while the window is in view,
+// and when the window comes back into view. refreshNow() is the page's
+// Refresh button (it says why, if it fails).
+export function useLiveRefresh(kind: "register" | "audit", enabled: boolean) {
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const mounted = useRef(true);
+
+  const run = useCallback(async (byHand: boolean) => {
+    if (!enabled) return;
+    if (byHand) setRefreshing(true);
+    const r = kind === "register" ? await store.refreshRegister() : await store.refreshAudit();
+    if (!mounted.current) return;
+    if (byHand) setRefreshing(false);
+    if (r.ok) {
+      setLastUpdated(new Date());
+    } else if (byHand) {
+      const why = explainLoadError(r.error);
+      toast.error(`Could not refresh. ${why.text}`, {
+        duration: 10000,
+        ...(why.signInExpired ? { action: { label: "Refresh page", onClick: () => window.location.reload() } } : {}),
+      });
+    }
+  }, [kind, enabled]);
+
+  useEffect(() => {
+    mounted.current = true;
+    if (!enabled) return () => { mounted.current = false; };
+    void run(false);
+    const inView = () => typeof document === "undefined" || document.visibilityState === "visible";
+    const timer = setInterval(() => { if (inView()) void run(false); }, LIVE_REFRESH_MS);
+    const onBack = () => { if (inView()) void run(false); };
+    document.addEventListener("visibilitychange", onBack);
+    window.addEventListener("focus", onBack);
+    return () => {
+      mounted.current = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onBack);
+      window.removeEventListener("focus", onBack);
+    };
+  }, [run, enabled]);
+
+  return { lastUpdated, refreshing, refreshNow: () => run(true) };
 }
 
 export function salesVelocityMap(sales: Sale[], days = 30): Map<string, number> {
