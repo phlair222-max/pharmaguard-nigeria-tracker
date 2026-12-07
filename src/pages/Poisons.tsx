@@ -422,9 +422,10 @@ export default function Poisons() {
         <CardHeader className="pb-3">
           <CardTitle className="text-base">Controlled substances on hand — running balance ({onHand.length})</CardTitle>
           {/* STEP 36j: register entries do not change stock (since Step 19); for an
-              API client the stock is kept by its own system, which updates it through the API */}
+              API client the stock is kept by its own system, which updates it through
+              the API, and a sale at PharmaGuard's Sales Counter also reduces it */}
           {isApiClient && (
-            <p className="text-xs text-muted-foreground">Your own system keeps your stock. These balances change only when it updates them through the API; a register entry does not change them.</p>
+            <p className="text-xs text-muted-foreground">These balances go down when you sell at PharmaGuard's Sales Counter, and change when your own system updates its stock through the API. A register entry sent through the API does not change them.</p>
           )}
         </CardHeader>
         <CardContent className="p-0">
