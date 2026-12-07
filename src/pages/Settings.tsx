@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // STEP 36j: + useCallback
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,7 +8,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { store, useStore, usePlan, GRACE_PERIOD_DAYS } from "@/lib/store"; // STEP 35c: one grace-period length
+import { store, useStore, usePlan, GRACE_PERIOD_DAYS, explainLoadError } from "@/lib/store"; // STEP 35c: one grace-period length; STEP 36j: explainLoadError
 import { toast } from "sonner";
 import { Building2, Upload, ImageIcon, User, Shield, FileCheck2, KeyRound, LogOut, CheckCircle2, XCircle, Eye, EyeOff, Users, Mail, Trash2, ToggleLeft, ToggleRight, CreditCard, AlertTriangle, Zap, Check } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
@@ -415,8 +415,16 @@ function SecurityTab({ username, loginActivity }: { username: string; loginActiv
               <KeyRound className="h-4 w-4 text-primary" /> Pharmacist Authorization PIN
             </div>
             <p className="text-xs text-muted-foreground">
-              {hasPin === true ? "You have a PIN set. Update it below." : "Set a 4-digit PIN to authorize controlled drug sales by Cashiers."}
-              {" "}Avoid easy PINs like 1111 or 1234, and never share it — every sale you authorize is recorded under your name in the Poisons Register.
+              {/* STEP 36j: an API client has no Cashiers: its Pharmacists sign entries that the pharmacy's own system sends through the API */}
+              {user?.isApiClient === true
+                ? <>
+                    {hasPin === true ? "You have a PIN set. Update it below." : "Set a 4-digit PIN to sign Poisons Register entries that your pharmacy's own system sends to PharmaGuard through the API."}
+                    {" "}Avoid easy PINs like 1111 or 1234, and never share it — every entry signed with it is recorded under your name in the Poisons Register. After several wrong PINs, signing through the API is paused for a while to protect your PIN.
+                  </>
+                : <>
+                    {hasPin === true ? "You have a PIN set. Update it below." : "Set a 4-digit PIN to authorize controlled drug sales by Cashiers."}
+                    {" "}Avoid easy PINs like 1111 or 1234, and never share it — every sale you authorize is recorded under your name in the Poisons Register.
+                  </>}
             </p>
             <div className="space-y-2">
               <div>
@@ -499,6 +507,13 @@ const TIER_LABEL: Record<string, string> = { free: "Free", basic: "Basic", pro: 
 const UPGRADE_ORDER = ["free", "basic", "pro"];
 
 type PlanRow = { tier: string; display_name: string; price_monthly: number; seat_price_monthly?: number | null }; // STEP 36f: + seat price
+// STEP 36j: the card saved for the monthly renewal, from my_saved_card()
+// (brand and last 4 digits only; the Owner only)
+type SavedCard = { has_card: boolean; brand: string | null; last4: string | null };
+const cardName = (c: SavedCard) => {
+  const brand = c.brand ? c.brand.charAt(0).toUpperCase() + c.brand.slice(1) : "Card";
+  return c.last4 ? `${brand} ending ${c.last4}` : "your saved card";
+};
 
 // ── Plan & Billing Tab ─────────────────────────────────────────────────────────
 function BillingTab({ organizationName }: { organizationName: string }) {
@@ -519,8 +534,28 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   // STEP 35e: Cancel subscription / Keep my plan
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [subBusy, setSubBusy] = useState(false);
+  // STEP 36j: is a card saved for the renewal? undefined = still checking,
+  // null = could not check (then nothing is said about it)
+  const [savedCard, setSavedCard] = useState<SavedCard | null | undefined>(undefined);
+  // STEP 36j: true while "Pay now and save my card" is in progress (read by the
+  // Paystack popup's callbacks, so a ref rather than state)
+  const payingEarlyRef = useRef(false);
 
   usePaystack();
+
+  const loadSavedCard = useCallback(async (): Promise<SavedCard | null> => {
+    try {
+      const { data, error } = await (supabase.rpc as any)("my_saved_card");
+      const card = error || !data ? null : (data as SavedCard);
+      setSavedCard(card);
+      return card;
+    } catch {
+      setSavedCard(null);
+      return null;
+    }
+  }, []);
+  // again when the paid-until date changes (a payment went through)
+  useEffect(() => { void loadSavedCard(); }, [loadSavedCard, user?.subscriptionExpiresAt]);
 
   useEffect(() => {
     (supabase.from as any)("plan_config")
@@ -559,10 +594,19 @@ function BillingTab({ organizationName }: { organizationName: string }) {
             );
             const result = await res.json();
             if (result.success) {
-              toast.success(isRenewal
-                ? `Payment received — your ${TIER_LABEL[result.tier] ?? result.tier} plan is renewed.` // STEP 35c
-                : `You're now on the ${TIER_LABEL[result.tier] ?? result.tier} plan!`);
+              // STEP 36j: say how long the plan is now paid for and, after
+              // "Pay now and save my card", whether the card was saved (Paystack
+              // saves only cards that can be charged again)
+              const paidEarly = payingEarlyRef.current;
+              const until = result.subscription_expires_at ? ` until ${format(new Date(result.subscription_expires_at), "dd MMM yyyy")}` : "";
               void store.hydrateFromSupabase();
+              const card = await loadSavedCard();
+              const cardText = !paidEarly ? ""
+                : card?.has_card ? ` Renewals will be charged to ${cardName(card)}.`
+                : " Your card could not be saved for automatic renewals — please contact PharmaGuard NG support.";
+              toast.success(isRenewal
+                ? `Payment received — your ${TIER_LABEL[result.tier] ?? result.tier} plan is paid${until}.${cardText}` // STEP 35c; STEP 36j: + date, card
+                : `You're now on the ${TIER_LABEL[result.tier] ?? result.tier} plan!`, { duration: 10000 });
             } else {
               toast.error(result.error || "Payment succeeded but activation failed — contact support with reference " + response.reference);
             }
@@ -571,15 +615,19 @@ function BillingTab({ organizationName }: { organizationName: string }) {
           } finally {
             setUpgradingTier(null);
             setPayingNewCard(false); // STEP 35c
+            payingEarlyRef.current = false; // STEP 36j
           }
         })();
       },
       onClose: () => {
-        toast.info(isRenewal
+        toast.info(payingEarlyRef.current
+          ? "Payment cancelled — nothing was charged and no card was saved. Your plan is unchanged." // STEP 36j
+          : isRenewal
           ? "Payment cancelled — this month is still unpaid." // STEP 35c
           : "Upgrade cancelled — you're still on your current plan.");
         setUpgradingTier(null);
         setPayingNewCard(false); // STEP 35c
+        payingEarlyRef.current = false; // STEP 36j
       },
     });
     handler.openIframe();
@@ -592,7 +640,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
     const useNewCard = opts?.useNewCard === true;
     setUpgradingTier(targetTier);
     setPayingNewCard(useNewCard);
-    const stopWaiting = () => { setUpgradingTier(null); setPayingNewCard(false); };
+    const stopWaiting = () => { setUpgradingTier(null); setPayingNewCard(false); payingEarlyRef.current = false; }; // STEP 36j: + payingEarlyRef
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) { toast.error("Not logged in"); stopWaiting(); return; }
@@ -616,10 +664,13 @@ function BillingTab({ organizationName }: { organizationName: string }) {
       const result = await res.json();
       const isRenewal = targetTier === paidTier; // STEP 35c
       if (result.status === "activated") {
+        // STEP 36j: + how long the plan is now paid for
+        const until = result.subscription_expires_at ? ` until ${format(new Date(result.subscription_expires_at), "dd MMM yyyy")}` : "";
         toast.success(isRenewal
-          ? `Payment received — your ${TIER_LABEL[targetTier] ?? targetTier} plan is renewed.`
+          ? `Payment received — your ${TIER_LABEL[targetTier] ?? targetTier} plan is paid${until}.`
           : `You're now on the ${TIER_LABEL[targetTier] ?? targetTier} plan!`);
         void store.hydrateFromSupabase();
+        void loadSavedCard(); // STEP 36j
         stopWaiting();
       } else if (result.status === "pending_payment") {
         toast.info("Completing payment now…");
@@ -660,6 +711,17 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   const showKeep = showsPaidPlan && cancelled && paidTimeLeft;
   const paidLabel = TIER_LABEL[paidTier] ?? paidTier;
   const paidUntilText = paidUntil ? format(paidUntil, "dd MMM yyyy") : "";
+  // STEP 36j: a free start (or any plan set by PharmaGuard with a paid-until
+  // date) has no saved card, so the renewal on the paid-until date cannot be
+  // charged: the pharmacy would go into the grace period and then to Free.
+  // Paying now (the plan it is already on) adds 30 days to the paid-until
+  // date, so no paid day is lost, and the card is saved for renewals.
+  const showNoCard = showsPaidPlan && paidTimeLeft && !inGrace && !cancelled && savedCard?.has_card === false;
+  const showCardOnFile = showsPaidPlan && !inGrace && savedCard?.has_card === true;
+  const payNowAndSaveCard = () => {
+    payingEarlyRef.current = true;
+    void upgradeTo(paidTier, { useNewCard: true }); // always the Paystack popup, so the card is saved
+  };
 
   const cancelSubscription = async () => {
     setSubBusy(true);
@@ -764,10 +826,34 @@ function BillingTab({ organizationName }: { organizationName: string }) {
           </div>
           {currentTier !== "free" && user?.subscriptionExpiresAt && (
             <p className="text-xs text-muted-foreground">
-              {inGrace ? "Payment overdue since" : cancelled ? "Cancelled — ends on" : "Renews on" /* STEP 35e */}{" "}
+              {inGrace ? "Payment overdue since" : cancelled ? "Cancelled — ends on" : showNoCard ? "Paid until" : "Renews on" /* STEP 35e; STEP 36j: "Paid until" when no card is saved */}{" "}
               {format(new Date(user.subscriptionExpiresAt), "dd MMM yyyy")}
               {cancelled && !inGrace ? ". Nothing more will be charged; after that date your pharmacy moves to the Free plan." : ""}
             </p>
+          )}
+          {/* STEP 36j: which card the renewal is charged to */}
+          {showCardOnFile && savedCard && (
+            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <CreditCard className="h-3.5 w-3.5 shrink-0" />
+              {cancelled ? `Saved card: ${cardName(savedCard)} (it will not be charged)` : `Renewals are charged to ${cardName(savedCard)}`}
+            </p>
+          )}
+          {/* STEP 36j: no card saved: the renewal cannot be charged */}
+          {showNoCard && (
+            <div className="mt-2 flex flex-col gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-3 sm:flex-row sm:items-start">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500 mt-0.5" />
+              <div className="flex-1 text-sm">
+                <p className="font-medium">No card saved for renewals</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {`Your ${paidLabel} plan is paid until ${paidUntilText}. With no card saved it cannot renew by itself: on that date your pharmacy goes into a ${GRACE_PERIOD_DAYS}-day grace period, then moves to the Free plan${isApiClient ? " and the API switches off" : ""}. `}
+                  {`Pay now to save your card: you pay this month's bill (plan + any extra staff seats), and 30 days are added to ${paidUntilText}, so you keep the days you already have.`}
+                </p>
+              </div>
+              <Button size="sm" className="shrink-0 gap-2" onClick={payNowAndSaveCard} disabled={upgradingTier !== null}>
+                <CreditCard className="h-4 w-4" />
+                {upgradingTier === paidTier ? "Opening…" : "Pay now and save my card"}
+              </Button>
+            </div>
           )}
           {currentTier === "free" && (
             <p className="text-xs text-muted-foreground">
@@ -900,6 +986,7 @@ function TeamTab({ organizationName }: { organizationName: string }) {
   const includedStaff = usePlan().staffLimit;
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<{ text: string; signInExpired: boolean } | null>(null); // STEP 36j: why the list could not be loaded
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"Pharmacist" | "Cashier">("Pharmacist");
   const [inviting, setInviting] = useState(false);
@@ -913,12 +1000,29 @@ function TeamTab({ organizationName }: { organizationName: string }) {
   const fetchMembers = async () => {
     if (!organizationId) return;
     setLoading(true);
-    const { data, error } = await (supabase.from as any)("memberships")
-      .select("*")
-      .eq("organization_id", organizationId)
-      .order("created_at", { ascending: true });
-    if (error) { toast.error("Failed to load team"); }
-    else setMembers(data || []);
+    // STEP 36j: says why it failed (was only "Failed to load team"), with a
+    // way out: "Refresh page" for an expired sign-in, otherwise "Try again"
+    let error: { message?: string; code?: string } | null = null;
+    try {
+      const res = await (supabase.from as any)("memberships")
+        .select("*")
+        .eq("organization_id", organizationId)
+        .order("created_at", { ascending: true });
+      error = res.error;
+      if (!error) { setMembers(res.data || []); setLoadError(null); }
+    } catch (e: any) {
+      error = { message: e?.message || "Network error" };
+    }
+    if (error) {
+      const why = explainLoadError(error);
+      setLoadError(why);
+      toast.error(`Could not load your team. ${why.text}`, {
+        duration: 10000,
+        action: why.signInExpired
+          ? { label: "Refresh page", onClick: () => window.location.reload() }
+          : { label: "Try again", onClick: () => { void fetchMembers(); } },
+      });
+    }
     setLoading(false);
   };
 
@@ -1180,6 +1284,13 @@ function TeamTab({ organizationName }: { organizationName: string }) {
           </h3>
           {loading ? (
             <p className="text-sm text-muted-foreground py-6 text-center">Loading team…</p>
+          ) : loadError && members.length === 0 ? ( /* STEP 36j: not "No team members yet" when the list did not load */
+            <div className="flex flex-col items-center gap-3 py-6 text-center">
+              <p className="text-sm text-muted-foreground">Could not load your team. {loadError.text}</p>
+              {loadError.signInExpired
+                ? <Button size="sm" variant="outline" onClick={() => window.location.reload()}>Refresh page</Button>
+                : <Button size="sm" variant="outline" onClick={() => { void fetchMembers(); }}>Try again</Button>}
+            </div>
           ) : members.length === 0 ? (
             <p className="text-sm text-muted-foreground py-6 text-center">No team members yet. Add your first staff seat above.</p>
           ) : (
