@@ -54,8 +54,7 @@ import {
   Plus,
   Copy,
   Ban,
-  RotateCcw,
-  ChevronDown,
+  ChevronDown, // STEP 36k-2: RotateCcw (Reactivate) removed
   ChevronUp,
   Check,
   Lock,
@@ -78,8 +77,7 @@ import {
   setOrgApiAccess,
   createApiKey,
   listApiKeys,
-  revokeApiKey,
-  reactivateApiKey,
+  revokeApiKey,              // STEP 36k-2: reactivateApiKey no longer used (a revoked key stays revoked)
   getMonthlyUsage,
   setOrgQuota,
 } from "@/lib/apiKeyUtils";
@@ -1545,7 +1543,12 @@ function ApiClientsTab() {
 
 // ── Key Manager ──────────────────────────────────────────────────────────────
 // Inline panel (not a modal) shown under an expanded API client row.
-// Handles listing, creating, revoking, and reactivating keys for one org.
+// Handles listing, creating and revoking keys for one org.
+// STEP 36k-2: no more "Reactivate". Since Step 36k a pharmacy's Owner revokes
+// its own keys (usually because a key leaked or a system was retired) and is
+// told this cannot be undone; the database now refuses to switch any revoked
+// key back on (trigger api_keys_keep_revoked). A new key is created instead.
+// Because revoking is final, Revoke now asks first.
 function KeyManager({ org }: { org: ApiClientOrg }) {
   const [keys, setKeys] = useState<ApiKey[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1555,6 +1558,7 @@ function KeyManager({ org }: { org: ApiClientOrg }) {
   const [creating, setCreating] = useState(false);
   const [revealedKey, setRevealedKey] = useState<{ raw: string; prefix: string } | null>(null);
   const [busyKeyId, setBusyKeyId] = useState<string | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<ApiKey | null>(null); // STEP 36k-2: confirm first
 
   const fetchKeys = useCallback(async () => {
     setLoading(true);
@@ -1613,25 +1617,13 @@ function KeyManager({ org }: { org: ApiClientOrg }) {
     setBusyKeyId(key.id);
     try {
       await revokeApiKey(key.id);
-      toast.success(`"${key.name}" revoked`);
+      toast.success(`"${key.name}" revoked — it no longer works`);
       fetchKeys();
     } catch (e: unknown) {
       toast.error("Failed to revoke: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setBusyKeyId(null);
-    }
-  };
-
-  const handleReactivate = async (key: ApiKey) => {
-    setBusyKeyId(key.id);
-    try {
-      await reactivateApiKey(key.id);
-      toast.success(`"${key.name}" reactivated`);
-      fetchKeys();
-    } catch (e: unknown) {
-      toast.error("Failed to reactivate: " + (e instanceof Error ? e.message : String(e)));
-    } finally {
-      setBusyKeyId(null);
+      setRevokeTarget(null); // STEP 36k-2
     }
   };
 
@@ -1748,7 +1740,7 @@ function KeyManager({ org }: { org: ApiClientOrg }) {
                 <div className="flex items-center gap-2">
                   <span className="font-medium">{key.name}</span>
                   <code className="text-muted-foreground">{key.keyPrefix}…</code>
-                  {key.isActive ? (
+                  {key.isActive && !key.revokedAt ? ( /* STEP 36k-2: + revokedAt */
                     <Badge className="text-xs bg-emerald-500/15 text-emerald-400 border-emerald-500/30 border">
                       active
                     </Badge>
@@ -1776,34 +1768,51 @@ function KeyManager({ org }: { org: ApiClientOrg }) {
                 </p>
               </div>
               <div className="shrink-0 ml-2">
-                {key.isActive ? (
+                {key.isActive && !key.revokedAt ? (
                   <Button
                     size="sm"
                     variant="ghost"
                     className="h-7 gap-1.5 text-red-400 hover:text-red-300 hover:bg-red-500/10"
                     disabled={busyKeyId === key.id}
-                    onClick={() => handleRevoke(key)}
+                    onClick={() => setRevokeTarget(key) /* STEP 36k-2: asks first */}
                   >
                     <Ban className="h-3.5 w-3.5" />
                     Revoke
                   </Button>
                 ) : (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-7 gap-1.5 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
-                    disabled={busyKeyId === key.id}
-                    onClick={() => handleReactivate(key)}
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Reactivate
-                  </Button>
+                  /* STEP 36k-2: a revoked key stays revoked (no Reactivate) */
+                  <span className="text-muted-foreground" title="A revoked key cannot be switched back on. Create a new key instead.">
+                    {key.revokedAt ? `Revoked ${new Date(key.revokedAt).toLocaleDateString()}` : "Switched off"}
+                  </span>
                 )}
               </div>
             </div>
           ))}
         </div>
       )}
+
+      {/* STEP 36k-2: revoking is final, so confirm first */}
+      <AlertDialog open={!!revokeTarget} onOpenChange={(o) => { if (!o && !busyKeyId) setRevokeTarget(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revoke "{revokeTarget?.name}" for {org.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Any system using this key stops working with PharmaGuard NG at once. A revoked key
+              cannot be switched back on; create a new key if the client needs one.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={!!busyKeyId}>Keep the key</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-red-600 hover:bg-red-700"
+              disabled={!!busyKeyId}
+              onClick={() => { if (revokeTarget) void handleRevoke(revokeTarget); }}
+            >
+              {busyKeyId ? "Revoking…" : "Revoke key"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
