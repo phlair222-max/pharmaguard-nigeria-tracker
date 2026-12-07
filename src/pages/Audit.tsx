@@ -7,8 +7,8 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useStore } from "@/lib/store";
 import { format, startOfDay } from "date-fns";
-import { FileDown, History, Search } from "lucide-react";
-import { usePlan } from "@/lib/store";
+import { FileDown, History, RefreshCw, Search } from "lucide-react"; // STEP 36j: + RefreshCw
+import { usePlan, useLiveRefresh } from "@/lib/store"; // STEP 36j: + useLiveRefresh
 import { UpgradePrompt } from "@/components/UpgradePrompt";
 
 export default function Audit() {
@@ -52,6 +52,9 @@ export default function Audit() {
 
 
   const plan = usePlan();
+  // STEP 36j: actions recorded by PharmaGuard's server (e.g. register entries
+  // sent through the API) appear without reloading the page
+  const live = useLiveRefresh("audit", plan.canAuditTrail);
   if (!plan.canAuditTrail) return <div className="p-6"><UpgradePrompt feature="Audit Trail" requiredPlan="basic" description="Full history of every change made in your pharmacy — who did what and when." /></div>;
   return (
     <div className="space-y-4">
@@ -96,7 +99,12 @@ export default function Audit() {
               <Input className="pl-7" placeholder="Search target, detail..." value={q} onChange={(e) => setQ(e.target.value)} />
             </div>
           </div>
-          <div className="col-span-2 flex items-end justify-end md:col-span-6">
+          <div className="col-span-2 flex flex-wrap items-center justify-end gap-2 md:col-span-6">
+            {/* STEP 36j: when the list was last brought up to date, and a Refresh button */}
+            {live.lastUpdated && <span className="text-xs text-muted-foreground" title="The list updates by itself every 30 seconds while this page is open">Updated {format(live.lastUpdated, "HH:mm")}</span>}
+            <Button size="sm" variant="ghost" onClick={() => { void live.refreshNow(); }} disabled={live.refreshing}>
+              <RefreshCw className={`mr-1.5 h-4 w-4 ${live.refreshing ? "animate-spin" : ""}`} />{live.refreshing ? "Refreshing…" : "Refresh"}
+            </Button>
             <Button size="sm" variant="outline" onClick={exportCsv}><FileDown className="mr-1.5 h-4 w-4" />Export CSV</Button>
           </div>
         </CardContent>
