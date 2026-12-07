@@ -11,11 +11,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { store, useStore } from "@/lib/store";
 import { NGN } from "@/lib/format";
 import { format } from "date-fns";
-import { ShieldAlert, ClipboardPlus, FileDown, ShieldCheck, PackagePlus, Lock } from "lucide-react";
+import { ShieldAlert, ClipboardPlus, FileDown, ShieldCheck, PackagePlus, Lock, RefreshCw } from "lucide-react"; // STEP 36j: + RefreshCw
 import { toast } from "sonner";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
-import { usePlan } from "@/lib/store";
+import { usePlan, useLiveRefresh } from "@/lib/store"; // STEP 36j: + useLiveRefresh
 import { UpgradePrompt } from "@/components/UpgradePrompt";
 import { resolveEffectiveRole, canReadRegisterLog, canAddRegisterEntry, canEditProducts } from "@/lib/permissions"; // STEP 33b
 
@@ -127,7 +127,10 @@ export default function Poisons() {
   // have not reached PharmaGuard yet (their own, so they can see them sync).
   // Exports and "Manage drugs" are for the Owner and Pharmacists.
   const canSeeLog = canReadRegisterLog(role);
-  const canManageDrugs = canEditProducts(role);
+  // STEP 36j: an API client's products are managed by its own system through
+  // the API (Inventory is view-only there), so no "Manage drugs" button
+  const isApiClient = user?.isApiClient === true;
+  const canManageDrugs = canEditProducts(role, isApiClient);
   const logEntries = canSeeLog ? dispenses : dispenses.filter((d) => d.syncStatus === "pending");
   const controlled = products.filter((p) => p.controlled);
   // STEP 31d: "on hand" lists archived controlled products only while they
@@ -276,6 +279,8 @@ export default function Poisons() {
 
 
   const plan = usePlan();
+  // STEP 36j: entries sent through the API appear without reloading the page
+  const live = useLiveRefresh("register", plan.canPoisonsRegister && canSeeLog);
   if (!plan.canPoisonsRegister) return <div className="p-6"><UpgradePrompt feature="Poisons Register" requiredPlan="basic" description="NAFDAC-compliant controlled drug dispensing log with pharmacist PIN authorization." /></div>;
   return (
     <div className="space-y-4">
@@ -308,7 +313,18 @@ export default function Poisons() {
 
       {/* STEP 31c: the statutory dispensing log (the register itself) comes first; stock on hand follows. */}
       <Card className="shadow-card">
-        <CardHeader className="pb-3"><CardTitle className="text-base">Statutory dispensing log{canSeeLog ? ` (${dispenses.length})` : ""} <span className="text-xs font-normal text-muted-foreground">· times in Lagos time (WAT)</span></CardTitle></CardHeader>
+        {/* STEP 36j: when the log was last brought up to date, and a Refresh button */}
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
+          <CardTitle className="text-base">Statutory dispensing log{canSeeLog ? ` (${dispenses.length})` : ""} <span className="text-xs font-normal text-muted-foreground">· times in Lagos time (WAT)</span></CardTitle>
+          {canSeeLog && (
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              {live.lastUpdated && <span title="The log updates by itself every 30 seconds while this page is open">Updated {lagosFormat(live.lastUpdated, "HH:mm")}</span>}
+              <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => { void live.refreshNow(); }} disabled={live.refreshing}>
+                <RefreshCw className={`mr-1 h-3.5 w-3.5 ${live.refreshing ? "animate-spin" : ""}`} />{live.refreshing ? "Refreshing…" : "Refresh"}
+              </Button>
+            </div>
+          )}
+        </CardHeader>
         <CardContent className="p-0">
           {/* STEP 33b: what a Cashier sees instead of the log (see canSeeLog). */}
           {!canSeeLog && (
@@ -403,7 +419,14 @@ export default function Poisons() {
       </Card>
 
       <Card className="shadow-card border-l-4 border-l-destructive">
-        <CardHeader className="pb-3"><CardTitle className="text-base">Controlled substances on hand — running balance ({onHand.length})</CardTitle></CardHeader>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">Controlled substances on hand — running balance ({onHand.length})</CardTitle>
+          {/* STEP 36j: register entries do not change stock (since Step 19); for an
+              API client the stock is kept by its own system, which updates it through the API */}
+          {isApiClient && (
+            <p className="text-xs text-muted-foreground">Your own system keeps your stock. These balances change only when it updates them through the API; a register entry does not change them.</p>
+          )}
+        </CardHeader>
         <CardContent className="p-0">
           {/* STEP 31f: same scroll box and fixed headings as the log. */}
           <Table containerClassName={SCROLL_BOX}>
