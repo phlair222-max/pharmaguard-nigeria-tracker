@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { format } from "date-fns";
 import { useSearchParams } from "react-router-dom";
+import { ApiKeysTab } from "@/components/ApiKeysTab"; // STEP 36k
 
 async function fileToDataUrl(file: File, max = 400): Promise<string> {
   const dataUrl = await new Promise<string>((res, rej) => {
@@ -69,6 +70,7 @@ export default function Settings() {
   const user = useStore((s) => s.user);
   const loginActivity = useStore((s) => s.loginActivity);
   const [searchParams] = useSearchParams();
+  const pagePlan = usePlan(); // STEP 36k
 
   const normalize = (s: typeof settings) => ({
     ...s,
@@ -88,6 +90,10 @@ export default function Settings() {
 
   const isOwnerOrLegacyAdmin =
     user?.memberRole === "Owner" || (user?.role === "Admin" && !user?.memberRole);
+  // STEP 36k: the Owner manages the pharmacy's API keys when its plan includes
+  // the API, or when it is an API client (also when its plan has lapsed, so a
+  // key can still be revoked). The database checks all of this again.
+  const showApiKeys = user?.memberRole === "Owner" && (pagePlan.canApiAccess || user?.isApiClient === true);
 
   // FIX: supports deep-linking from the sidebar's "Upgrade" link
   // (?tab=billing) straight into this tab, instead of landing on Details
@@ -98,6 +104,8 @@ export default function Settings() {
       ? "billing"
       : requestedTab === "team" && isOwnerOrLegacyAdmin
       ? "team"
+      : requestedTab === "api" && showApiKeys // STEP 36k
+      ? "api"
       : "details";
 
   useEffect(() => {
@@ -155,6 +163,9 @@ export default function Settings() {
           )}
           {isOwnerOrLegacyAdmin && (
             <TabsTrigger value="team"><Users className="mr-1.5 h-4 w-4" />Team</TabsTrigger>
+          )}
+          {showApiKeys && ( /* STEP 36k */
+            <TabsTrigger value="api"><KeyRound className="mr-1.5 h-4 w-4" />API Keys</TabsTrigger>
           )}
         </TabsList>
 
@@ -295,6 +306,12 @@ export default function Settings() {
         {isOwnerOrLegacyAdmin && (
           <TabsContent value="team">
             <TeamTab organizationName={settings.name} />
+          </TabsContent>
+        )}
+
+        {showApiKeys && ( /* STEP 36k */
+          <TabsContent value="api">
+            <ApiKeysTab />
           </TabsContent>
         )}
       </Tabs>
@@ -917,11 +934,18 @@ function BillingTab({ organizationName }: { organizationName: string }) {
         </div>
       )}
 
-      <p className="text-xs text-muted-foreground">
-        Subscriptions renew automatically every 30 days using your saved card. If a renewal charge fails,
-        you'll get a {GRACE_PERIOD_DAYS}-day grace period to update payment before being moved back to Free.
-        {" "}You can cancel at any time: your plan stays until the end of the period you have paid for. {/* STEP 35e */}
-      </p>
+      {/* STEP 36k: a plan with no paid-until date is managed by PharmaGuard NG and never renewed or charged */}
+      {showsPaidPlan && !paidUntil ? (
+        <p className="text-xs text-muted-foreground">
+          This plan is managed by PharmaGuard NG: it is not renewed or charged automatically. Contact PharmaGuard NG about any change.
+        </p>
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          Subscriptions renew automatically every 30 days using your saved card. If a renewal charge fails,
+          you'll get a {GRACE_PERIOD_DAYS}-day grace period to update payment before being moved back to Free.
+          {" "}You can cancel at any time: your plan stays until the end of the period you have paid for. {/* STEP 35e */}
+        </p>
+      )}
 
       {/* STEP 35e: confirm before cancelling */}
       <AlertDialog open={confirmCancel} onOpenChange={(o) => { if (!subBusy) setConfirmCancel(o); }}>
