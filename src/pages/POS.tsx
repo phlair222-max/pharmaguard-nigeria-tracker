@@ -6,8 +6,8 @@ import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { Search, Plus, Minus, Trash2, ShoppingCart, Printer, Zap, ShieldAlert, ScanLine } from "lucide-react";
-import { store, useStore, SaleItem } from "@/lib/store";
+import { Search, Plus, Minus, Trash2, ShoppingCart, Printer, Zap, ShieldAlert, ScanLine, Building2 } from "lucide-react"; // STEP 37d-2: + Building2
+import { store, useStore, SaleItem, useBranch, useBranchProducts } from "@/lib/store"; // STEP 37d-2: + useBranch, useBranchProducts
 import { NGN, expiryStatus } from "@/lib/format";
 import { toast } from "sonner";
 import { format } from "date-fns";
@@ -19,15 +19,25 @@ type CartLine = SaleItem & { stock: number; cost: number };
 
 const LAST_RECEIPT_KEY = "pharmaguard_last_receipt";
 
+// STEP 37d-2: every value typed by people (names, addresses, items, customer)
+// is escaped before it goes into the receipt, so it is always shown as text.
+const esc = (v: unknown) =>
+  String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
 // ── Build receipt HTML string (used by both auto-print and manual reprint) ────
+// STEP 37d-2: a sale in a branch prints that branch's name, address, phone and
+// premises licence (saved with the receipt; older receipts print the pharmacy's).
 function buildReceiptHtml(sale: any, settings: any): string {
   const logoHtml = settings.logo
-    ? `<div style="margin-bottom:4px"><img src="${settings.logo}" style="height:50px;width:50px;object-fit:contain"/></div>`
+    ? `<div style="margin-bottom:4px"><img src="${esc(settings.logo)}" style="height:50px;width:50px;object-fit:contain"/></div>`
     : "";
+  const address = sale.branchAddress ?? settings.address;
+  const phone = sale.branchPhone ?? settings.phone;
+  const licence = sale.branchLicense ?? settings.premiseLicense;
 
   const itemRows = (sale.items as SaleItem[]).map((it: SaleItem) =>
     `<tr>
-      <td style="padding-bottom:2px;padding-right:4px">${it.name}</td>
+      <td style="padding-bottom:2px;padding-right:4px">${esc(it.name)}</td>
       <td style="text-align:center;padding-bottom:2px;padding-right:4px">${it.qty}</td>
       <td style="text-align:right;padding-bottom:2px">${(it.qty * it.price).toFixed(2)}</td>
     </tr>`
@@ -40,9 +50,10 @@ function buildReceiptHtml(sale: any, settings: any): string {
   const cashLines = sale.payment === "Cash"
     ? `<div style="display:flex;justify-content:space-between"><span>Tendered</span><span>${Number(sale.tendered).toFixed(2)}</span></div>
        <div style="display:flex;justify-content:space-between"><span>Change</span><span>${Number(sale.change).toFixed(2)}</span></div>` : "";
-  const customerLine = sale.customer ? `<div>Customer: ${sale.customer}</div>` : "";
-  const emailLine = settings.email ? `<div>${settings.email}</div>` : "";
-  const licLine = settings.premiseLicense ? `<div>Lic: ${settings.premiseLicense}</div>` : "";
+  const customerLine = sale.customer ? `<div>Customer: ${esc(sale.customer)}</div>` : "";
+  const emailLine = settings.email ? `<div>${esc(settings.email)}</div>` : "";
+  const licLine = licence ? `<div>Lic: ${esc(licence)}</div>` : "";
+  const branchLine = sale.branchName ? `<div style="font-size:10px">${esc(sale.branchName)}</div>` : "";
   const dateStr = format(new Date(sale.createdAt), "dd MMM yyyy HH:mm");
 
   return `<!DOCTYPE html>
@@ -64,15 +75,16 @@ function buildReceiptHtml(sale: any, settings: any): string {
 <body>
   <div style="text-align:center;margin-bottom:6px">
     ${logoHtml}
-    <div style="font-weight:700;font-size:13px;text-transform:uppercase">${settings.name || ""}</div>
-    <div style="font-size:10px">${settings.address || ""}</div>
-    <div style="font-size:10px">Tel: ${settings.phone || ""}</div>
+    <div style="font-weight:700;font-size:13px;text-transform:uppercase">${esc(settings.name || "")}</div>
+    ${branchLine}
+    <div style="font-size:10px">${esc(address || "")}</div>
+    <div style="font-size:10px">Tel: ${esc(phone || "")}</div>
     <div style="font-size:10px">${emailLine}${licLine}</div>
   </div>
   <div style="border-top:1px dashed #000;border-bottom:1px dashed #000;padding:4px 0;font-size:10px">
     <div>Receipt: ${sale.id.slice(0,8).toUpperCase()}</div>
     <div>Date: ${dateStr}</div>
-    <div>Cashier: ${sale.cashier}</div>
+    <div>Cashier: ${esc(sale.cashier)}</div>
     ${customerLine}
   </div>
   <table>
@@ -85,7 +97,7 @@ function buildReceiptHtml(sale: any, settings: any): string {
       <span>TOTAL (NGN)</span><span>${Number(sale.total).toFixed(2)}</span>
     </div>
     <div style="display:flex;justify-content:space-between;margin-top:2px">
-      <span>Payment</span><span>${sale.payment}</span>
+      <span>Payment</span><span>${esc(sale.payment)}</span>
     </div>
     ${cashLines}
   </div>
@@ -125,7 +137,11 @@ function printReceiptViaIframe(sale: any, settings: any) {
 }
 
 export default function POS() {
-  const products = useStore((s) => s.products);
+  // STEP 37d-2: a sale comes out of ONE branch's stock: the branch chosen at the
+  // top of the screen. The products show that branch's stock.
+  const products = useBranchProducts();
+  const branch = useBranch();
+  const sellBranch = branch.current;
   const user = useStore((s) => s.user);
   const settings = useStore((s) => s.settings);
   const [q, setQ] = useState("");
@@ -163,6 +179,18 @@ export default function POS() {
   // Poisons Register entry of that sale; cleared after the sale.
   const [authorizationId, setAuthorizationId] = useState<string | null>(null);
   const [barcodeScanOpen, setBarcodeScanOpen] = useState(false);
+
+  // STEP 37d-2: a cart belongs to one branch's stock; switching branch empties it
+  const branchKey = sellBranch?.id ?? "";
+  const lastBranchRef = useRef(branchKey);
+  useEffect(() => {
+    if (lastBranchRef.current === branchKey) return;
+    lastBranchRef.current = branchKey;
+    setCart((c) => {
+      if (c.length > 0) toast.info("Cart emptied: you switched branch. Add the items again from this branch's stock.");
+      return [];
+    });
+  }, [branchKey]);
 
   const results = useMemo(() => {
     const term = q.trim().toLowerCase();
@@ -265,6 +293,7 @@ export default function POS() {
         total, profit, payment,
         cashier: user?.username || "user",
         customer: customer || undefined,
+        branchId: sellBranch?.id ?? null, // STEP 37d-2
       });
 
       if (!result.ok) {
@@ -299,6 +328,7 @@ export default function POS() {
             prescriptionRef: f.prescriptionRef,
             // STEP 20c: pharmacist authorization (Cashier sales; null otherwise)
             authorizationId,
+            branchId: sale.branchId ?? null, // STEP 37d-2: the sale's branch
           });
           if (!dResult.ok) dispenseFailures.push(l.name);
         }
@@ -319,6 +349,13 @@ export default function POS() {
         vatAmount,
         vatRate,
         vatEnabled,
+        // STEP 37d-2: with several branches, the receipt shows the branch's premises
+        ...(branch.multi && sellBranch ? {
+          branchName: sellBranch.name,
+          branchAddress: sellBranch.address ?? "",
+          branchPhone: sellBranch.phone ?? "",
+          branchLicense: sellBranch.premiseLicense ?? "",
+        } : {}),
       };
 
       // Persist to localStorage so button stays clickable after navigation
@@ -349,6 +386,8 @@ export default function POS() {
 
   const checkout = () => {
     if (cart.length === 0 || submitting) return;
+    // STEP 37d-2: never without a branch when the pharmacy has branches
+    if (branch.loaded && !sellBranch) { toast.error("Choose the branch you are selling from first."); return; }
     // STEP 19c: the Poisons Register needs a batch number for every controlled
     // item. Check BEFORE the sale is saved — otherwise the sale would go
     // through and its register entry would then be refused.
@@ -382,6 +421,12 @@ export default function POS() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight md:text-3xl">Sales Counter</h1>
           <p className="text-sm text-muted-foreground">Fast point-of-sale for the pharmacy counter</p>
+          {/* STEP 37d-2: which branch's stock the sale comes out of */}
+          {branch.multi && sellBranch && (
+            <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Building2 className="h-3.5 w-3.5 shrink-0" /> Selling from <span className="font-medium text-foreground">{sellBranch.name}</span>
+            </p>
+          )}
         </div>
         <Button
           size="sm"
@@ -399,6 +444,37 @@ export default function POS() {
         </Button>
       </div>
 
+      {/* STEP 37d-2: selling needs one branch */}
+      {branch.noBranch ? (
+        <Card className="shadow-card">
+          <CardContent className="flex items-start gap-3 p-6 text-sm">
+            <Building2 className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
+            <div>
+              <p className="font-medium">You are not assigned to an open branch.</p>
+              <p className="text-muted-foreground">Ask the Owner to add you to a branch in Settings → Team. Until then you cannot sell.</p>
+            </div>
+          </CardContent>
+        </Card>
+      ) : branch.isAll ? (
+        <Card className="shadow-card">
+          <CardContent className="space-y-3 p-6">
+            <div className="flex items-start gap-3 text-sm">
+              <Building2 className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
+              <div>
+                <p className="font-medium">Choose the branch you are selling from</p>
+                <p className="text-muted-foreground">You are viewing all branches together. A sale always comes out of one branch's stock.</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {branch.mine.map((b) => (
+                <Button key={b.id} variant="outline" onClick={() => store.setSelectedBranch(b.id)}>
+                  <Building2 className="mr-2 h-4 w-4" />{b.name}{b.isMain ? " (Main)" : ""}
+                </Button>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      ) : (
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
         <div className="space-y-3 lg:col-span-3">
           <Card className="shadow-card">
@@ -575,6 +651,7 @@ export default function POS() {
           </CardContent>
         </Card>
       </div>
+      )}
 
       <BarcodeScanner open={barcodeScanOpen} onOpenChange={setBarcodeScanOpen}
         onScanned={onBarcodeScanned} title="Scan Product Barcode" />
