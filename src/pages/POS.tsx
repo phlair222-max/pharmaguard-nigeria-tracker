@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Search, Plus, Minus, Trash2, ShoppingCart, Printer, Zap, ShieldAlert, ScanLine, Building2 } from "lucide-react"; // STEP 37d-2: + Building2
 import { store, useStore, SaleItem, useBranch, useBranchProducts } from "@/lib/store"; // STEP 37d-2: + useBranch, useBranchProducts
 import { NGN, expiryStatus } from "@/lib/format";
+import { parseScan, sameBarcode, sameBatch } from "@/lib/gs1"; // STEP 37d-2c
 import { toast } from "sonner";
 import { format } from "date-fns";
 import { supabase } from "@/integrations/supabase/client";
@@ -205,10 +206,11 @@ export default function POS() {
       // not expired first, A to Z, and for one drug the batch expiring first —
       // so Enter adds the batch to sell first.
       const words = term.split(/\s+/).filter(Boolean);
+      const scanned = parseScan(q); // STEP 37d-2c: a barcode or square code typed / scanned into the box
       const today = new Date().toISOString().slice(0, 10);
       const rank = (p: typeof list[number]) => {
         const name = p.name.toLowerCase(), gen = (p.generic || "").toLowerCase();
-        if (p.barcode === term) return 0;
+        if (p.barcode && sameBarcode(p.barcode, scanned)) return 0;
         if (name.startsWith(term)) return 1;
         if (name.split(/[^a-z0-9]+/).some((w) => w.startsWith(words[0]))) return 2;
         if (gen.startsWith(term) || gen.split(/[^a-z0-9]+/).some((w) => w.startsWith(words[0]))) return 3;
@@ -217,7 +219,7 @@ export default function POS() {
       const sellable = (p: typeof list[number]) => p.quantity > 0 && !(p.expiry && p.expiry < today);
       list = list
         .filter((p) => {
-          if (p.barcode === term) return true;
+          if (p.barcode && sameBarcode(p.barcode, scanned)) return true;
           const hay = `${p.name} ${p.generic || ""} ${p.nafdac || ""}`.toLowerCase();
           return words.every((w) => hay.includes(w));
         })
@@ -273,20 +275,41 @@ export default function POS() {
   // batch to sell first: in stock (beyond what is already in the cart), not
   // expired, the earliest expiry (first expiry, first out). With none left, a
   // match is still added so the person sees why (out of stock / expired).
+  // STEP 37d-2c: the square GS1 code also says the pack's batch and expiry:
+  // that exact batch is sold, and an expired pack is refused whatever the
+  // entry says. Works the same from the camera and from a USB / Bluetooth scanner.
   const onBarcodeScanned = (barcode: string) => {
-    const matches = products.filter((p) => p.barcode === barcode && p.active !== false);
-    const inCart = (id: string) => cart.find((l) => l.productId === id)?.qty ?? 0;
-    const sellable = matches
-      .filter((p) => p.quantity > inCart(p.id) && !(p.expiry && expiryStatus(p.expiry) === "expired"))
-      .sort((a, b) => (a.expiry || "9999-12-31").localeCompare(b.expiry || "9999-12-31"));
-    const exact = sellable[0] ?? matches.find((p) => p.quantity > 0) ?? matches[0] ?? products.find((p) => p.barcode === barcode);
-    if (exact) {
-      add(exact.id);
-      if (exact.quantity > 0 && !(exact.expiry && expiryStatus(exact.expiry) === "expired")) toast.success(`Added: ${exact.name}${matches.length > 1 ? ` (batch ${exact.batch || "—"})` : ""}`);
+    const scan = parseScan(barcode);
+    if (scan.expiry && scan.expiry < format(new Date(), "yyyy-MM-dd")) {
+      toast.error(`This pack expired on ${format(new Date(scan.expiry), "dd MMM yyyy")} and cannot be sold.`, { duration: 10000 });
       return;
     }
-    setQ(barcode);
-    toast.info(`Barcode ${barcode} — no exact match, showing search results`);
+    const matches = products.filter((p) => sameBarcode(p.barcode, scan) && p.active !== false);
+    const inCart = (id: string) => cart.find((l) => l.productId === id)?.qty ?? 0;
+    const fits = (p: typeof products[number]) => p.quantity > inCart(p.id) && !(p.expiry && expiryStatus(p.expiry) === "expired");
+    if (scan.batch) { // the batch printed on the pack
+      const ofBatch = matches.filter((p) => sameBatch(p.batch, scan));
+      const pick = ofBatch.find(fits) ?? ofBatch[0];
+      if (pick) {
+        add(pick.id);
+        if (fits(pick)) toast.success(`Added: ${pick.name} (batch ${pick.batch || "—"})`);
+        return;
+      }
+    }
+    const sellable = matches
+      .filter(fits)
+      .sort((a, b) => (a.expiry || "9999-12-31").localeCompare(b.expiry || "9999-12-31"));
+    const exact = sellable[0] ?? matches.find((p) => p.quantity > 0) ?? matches[0] ?? products.find((p) => sameBarcode(p.barcode, scan));
+    if (exact) {
+      add(exact.id);
+      if (fits(exact)) {
+        toast.success(`Added: ${exact.name}${matches.length > 1 ? ` (batch ${exact.batch || "—"})` : ""}`);
+        if (scan.batch) toast.warning(`The batch on the pack${scan.batchUncertain ? "" : ` (${scan.batch})`} is not in Inventory, so batch ${exact.batch || "—"} was added. Add the pack's batch in Inventory.`, { duration: 10000 });
+      }
+      return;
+    }
+    setQ(scan.code);
+    toast.info(`Barcode ${scan.code} — no exact match, showing search results`);
   };
 
   const setQty = (id: string, qty: number) =>
@@ -530,9 +553,10 @@ export default function POS() {
                       // the number and presses Enter, or typed by hand) adds the batch to
                       // sell first, and the box is emptied for the next scan
                       const term = q.trim();
-                      if (term && products.some((p) => p.barcode === term)) { e.preventDefault(); onBarcodeScanned(term); setQ(""); return; }
-                      if (/^\d{8,14}$/.test(term) && !products.some((p) => p.name.toLowerCase().includes(term) || (p.nafdac || "").toLowerCase().includes(term))) {
-                        toast.error(`No product has the barcode ${term}. Save it in Inventory (Barcode field) first.`);
+                      const scan = parseScan(q); // STEP 37d-2c: also the square code (batch and expiry)
+                      if (term && products.some((p) => sameBarcode(p.barcode, scan))) { e.preventDefault(); onBarcodeScanned(q); setQ(""); return; }
+                      if (scan.isGs1 || (/^\d{8,14}$/.test(term) && !products.some((p) => p.name.toLowerCase().includes(term) || (p.nafdac || "").toLowerCase().includes(term)))) {
+                        toast.error(`No product has the barcode ${scan.code}. Save it in Inventory (Barcode field) first.`);
                         setQ("");
                         return;
                       }
