@@ -198,12 +198,32 @@ export default function POS() {
     if (filter === "controlled") list = list.filter((p) => p.controlled);
     else if (filter === "low") list = list.filter((p) => p.quantity <= p.reorderLevel);
     if (term) {
-      list = list.filter((p) =>
-        p.name.toLowerCase().includes(term) ||
-        p.generic.toLowerCase().includes(term) ||
-        p.barcode === term ||
-        p.nafdac.toLowerCase().includes(term)
-      );
+      // STEP 37d-2b: every typed word must appear (so "para 500" finds
+      // "Paracetamol 500mg"), and the best matches come first: an exact barcode,
+      // then names starting with the typed text, then a word of the name, then
+      // the generic name, then anything else. Within each group: in stock and
+      // not expired first, A to Z, and for one drug the batch expiring first —
+      // so Enter adds the batch to sell first.
+      const words = term.split(/\s+/).filter(Boolean);
+      const today = new Date().toISOString().slice(0, 10);
+      const rank = (p: typeof list[number]) => {
+        const name = p.name.toLowerCase(), gen = (p.generic || "").toLowerCase();
+        if (p.barcode === term) return 0;
+        if (name.startsWith(term)) return 1;
+        if (name.split(/[^a-z0-9]+/).some((w) => w.startsWith(words[0]))) return 2;
+        if (gen.startsWith(term) || gen.split(/[^a-z0-9]+/).some((w) => w.startsWith(words[0]))) return 3;
+        return 4;
+      };
+      const sellable = (p: typeof list[number]) => p.quantity > 0 && !(p.expiry && p.expiry < today);
+      list = list
+        .filter((p) => {
+          if (p.barcode === term) return true;
+          const hay = `${p.name} ${p.generic || ""} ${p.nafdac || ""}`.toLowerCase();
+          return words.every((w) => hay.includes(w));
+        })
+        .map((p) => ({ p, r: rank(p), s: sellable(p) ? 0 : 1 }))
+        .sort((a, b) => a.r - b.r || a.s - b.s || a.p.name.localeCompare(b.p.name) || (a.p.expiry || "9999").localeCompare(b.p.expiry || "9999"))
+        .map((x) => x.p);
     }
     return list;
   }, [q, products, filter]);
@@ -235,6 +255,9 @@ export default function POS() {
     const p = products.find((x) => x.id === id);
     if (!p) return;
     if (p.quantity <= 0) { toast.error("Out of stock"); return; }
+    // STEP 37d-2b: an expired batch is never sold (the product card was already
+    // disabled; a barcode scan reached here without the check)
+    if (p.expiry && expiryStatus(p.expiry) === "expired") { toast.error(`${p.name} (batch ${p.batch || "—"}) has expired and cannot be sold`); return; }
     setCart((c) => {
       const ex = c.find((l) => l.productId === id);
       if (ex) {
@@ -246,9 +269,22 @@ export default function POS() {
     if (quickMode) setQ("");
   };
 
+  // STEP 37d-2b: several batches of one drug share its barcode. A scan picks the
+  // batch to sell first: in stock (beyond what is already in the cart), not
+  // expired, the earliest expiry (first expiry, first out). With none left, a
+  // match is still added so the person sees why (out of stock / expired).
   const onBarcodeScanned = (barcode: string) => {
-    const exact = products.find((p) => p.barcode === barcode);
-    if (exact) { add(exact.id); toast.success(`Added: ${exact.name}`); return; }
+    const matches = products.filter((p) => p.barcode === barcode && p.active !== false);
+    const inCart = (id: string) => cart.find((l) => l.productId === id)?.qty ?? 0;
+    const sellable = matches
+      .filter((p) => p.quantity > inCart(p.id) && !(p.expiry && expiryStatus(p.expiry) === "expired"))
+      .sort((a, b) => (a.expiry || "9999-12-31").localeCompare(b.expiry || "9999-12-31"));
+    const exact = sellable[0] ?? matches.find((p) => p.quantity > 0) ?? matches[0] ?? products.find((p) => p.barcode === barcode);
+    if (exact) {
+      add(exact.id);
+      if (exact.quantity > 0 && !(exact.expiry && expiryStatus(exact.expiry) === "expired")) toast.success(`Added: ${exact.name}${matches.length > 1 ? ` (batch ${exact.batch || "—"})` : ""}`);
+      return;
+    }
     setQ(barcode);
     toast.info(`Barcode ${barcode} — no exact match, showing search results`);
   };
@@ -488,7 +524,20 @@ export default function POS() {
                     className="h-11 pl-9 text-base"
                     value={q}
                     onChange={(e) => setQ(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && results[0]) add(results[0].id); }}
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter") return;
+                      // STEP 37d-2b: a barcode (from a USB / Bluetooth scanner, which types
+                      // the number and presses Enter, or typed by hand) adds the batch to
+                      // sell first, and the box is emptied for the next scan
+                      const term = q.trim();
+                      if (term && products.some((p) => p.barcode === term)) { e.preventDefault(); onBarcodeScanned(term); setQ(""); return; }
+                      if (/^\d{8,14}$/.test(term) && !products.some((p) => p.name.toLowerCase().includes(term) || (p.nafdac || "").toLowerCase().includes(term))) {
+                        toast.error(`No product has the barcode ${term}. Save it in Inventory (Barcode field) first.`);
+                        setQ("");
+                        return;
+                      }
+                      if (results[0]) add(results[0].id);
+                    }}
                   />
                 </div>
                 <Button size="icon" variant="outline" className="h-11 w-11 shrink-0"
