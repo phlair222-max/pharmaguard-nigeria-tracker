@@ -14,8 +14,8 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Plus, Pencil, Trash2, PackagePlus, Search, Upload, Download, AlertTriangle, ArrowUp, ArrowDown, ArrowUpDown, ShieldAlert, ScanLine, Camera, Pill, ShoppingBasket, GraduationCap, MapPin, Archive, ChevronLeft, ChevronRight, Lock } from "lucide-react";
-import { store, useStore, Product, salesVelocityMap, movementSpeed } from "@/lib/store";
+import { Plus, Pencil, Trash2, PackagePlus, Search, Upload, Download, AlertTriangle, ArrowUp, ArrowDown, ArrowUpDown, ShieldAlert, ScanLine, Camera, Pill, ShoppingBasket, GraduationCap, MapPin, Archive, ChevronLeft, ChevronRight, Lock, Building2 } from "lucide-react"; // STEP 37d-2: + Building2
+import { store, useStore, Product, salesVelocityMap, movementSpeed, useBranch, useBranchProducts, BRANCHES_NOT_LOADED, type StockChange } from "@/lib/store"; // STEP 37d-2: + branches
 import { NGN, expiryTier, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format"; // STEP 36f: expiryBadgeClass no longer used here
 import { toast } from "sonner";
 import { format } from "date-fns";
@@ -102,8 +102,21 @@ function rankNemlResults<T extends { name: string }>(rows: T[], words: string[])
   return [...rows].sort((a, b) => score(a) - score(b) || a.name.localeCompare(b.name) || srcRank(a) - srcRank(b));
 }
 
+// STEP 37d-2: the figures kept per branch (stock, reorder level and quantity,
+// shelf location, last restocked) and a comparison that treats empty values alike
+const BRANCH_KEYS = new Set<string>(["quantity", "reorderLevel", "reorderQuantity", "shelfAisle", "shelfShelf", "shelfBin", "lastRestocked"]);
+const blank = (v: unknown) => v === undefined || v === null || v === "";
+const sameValue = (a: unknown, b: unknown) => (blank(a) && blank(b)) || a === b;
+
 export default function Inventory() {
-  const products = useStore((s) => s.products);
+  // STEP 37d-2: the stock, reorder level, shelf and last-restocked date shown are
+  // those of the branch chosen at the top (with "All branches": the totals, and
+  // stock cannot be changed until a branch is chosen). The product list itself is
+  // shared by every branch.
+  const products = useBranchProducts();
+  const branch = useBranch();
+  const stockLocked = branch.isAll;
+  const stockBranch = branch.current;
   const sales = useStore((s) => s.sales);
   const suppliers = useStore((s) => s.suppliers);
   // STEP 34d: only the Owner and Pharmacists may add, change, receive, delete or
@@ -130,6 +143,9 @@ export default function Inventory() {
   const [open, setOpen] = useState(false);
   const [receiveFor, setReceiveFor] = useState<Product | null>(null);
   const [receiveQty, setReceiveQty] = useState(0);
+  const [receiving, setReceiving] = useState(false); // STEP 37d-2
+  const [saving, setSaving] = useState(false);       // STEP 37d-2
+  const [importing, setImporting] = useState(false); // STEP 37d-2
   const [confirmDelete, setConfirmDelete] = useState<Product | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
@@ -313,16 +329,72 @@ export default function Inventory() {
     setSelectedNeml(null); setNemlResults([]); setNemlOpen(false); setNewCat(""); // STEP 25d
     setOpen(true);
   };
-  const performSave = () => {
+  // STEP 37d-2: a change is saved in two parts: the product's own details
+  // (shared by every branch) and this branch's figures (stock, reorder level and
+  // quantity, shelf, last restocked) through the database's stock check. The
+  // stock figure is only saved if nobody sold or changed it since the form was
+  // opened; otherwise nothing is saved and the person is told.
+  const performSave = async () => {
+    if (saving) return;
     const final = { ...draft };
     if (final.supplierId) {
       const s = suppliers.find((x) => x.id === final.supplierId);
       if (s) final.supplier = s.name;
     }
-    if (editing) { store.updateProduct(editing.id, final); toast.success("Product updated"); }
-    else { store.addProduct(final); toast.success("Product added"); }
-    setOpen(false);
-    setDupWarn(null);
+    if (!editing) {
+      store.addProduct(stockLocked ? { ...final, quantity: 0 } : final, stockBranch?.id ?? null);
+      toast.success(stockLocked ? "Product added with no stock. Choose a branch at the top to receive its stock."
+        : branch.multi && stockBranch ? `Product added — its stock is in ${stockBranch.name}` : "Product added");
+      setOpen(false);
+      setDupWarn(null);
+      return;
+    }
+    const own: Record<string, unknown> = {};
+    const after = final as Record<string, unknown>;
+    const before = editing as unknown as Record<string, unknown>;
+    for (const k of Object.keys(after)) {
+      if (BRANCH_KEYS.has(k) || k === "id") continue;
+      if (!sameValue(after[k], before[k])) own[k] = after[k];
+    }
+    // the branches have not loaded: the product's own details can be saved, but
+    // not a change to stock, reorder levels, shelf or last restocked
+    if (!branch.loaded) {
+      const branchChanged = [...BRANCH_KEYS].some((k) => !sameValue(after[k], before[k]));
+      if (branchChanged) { toast.error(`Not saved: ${BRANCHES_NOT_LOADED}`, { duration: 10000 }); return; }
+    }
+    let change: StockChange | null = null;
+    if (!stockLocked && stockBranch) {
+      const c: StockChange = { productId: editing.id };
+      if (!sameValue(final.quantity, editing.quantity)) { c.quantity = Number(final.quantity) || 0; c.expectedQuantity = editing.quantity; }
+      if (!sameValue(final.reorderLevel, editing.reorderLevel)) c.reorderLevel = Number(final.reorderLevel) || 0;
+      if (!sameValue(final.reorderQuantity, editing.reorderQuantity)) c.reorderQuantity = Number(final.reorderQuantity) || 0;
+      if (!sameValue(final.shelfAisle, editing.shelfAisle)) c.shelfAisle = final.shelfAisle || null;
+      if (!sameValue(final.shelfShelf, editing.shelfShelf)) c.shelfShelf = final.shelfShelf || null;
+      if (!sameValue(final.shelfBin, editing.shelfBin)) c.shelfBin = final.shelfBin || null;
+      if (!sameValue(final.lastRestocked, editing.lastRestocked)) c.lastRestocked = final.lastRestocked || null;
+      if (Object.keys(c).length > 1) change = c;
+    }
+    setSaving(true);
+    try {
+      if (change) {
+        const r = await store.changeStock(stockBranch!.id, [change], "Edited in Inventory");
+        if (!r.ok) {
+          toast.error(`Not saved: ${r.error}`, { duration: 10000 });
+          // the figures behind the form are brought up to date (your changes stay in
+          // the form), so pressing Save again compares with the stock as it is now
+          await store.refreshNow();
+          const fresh = store.branchProduct(editing.id);
+          if (fresh) setEditing(fresh);
+          return;
+        }
+      }
+      if (Object.keys(own).length > 0) store.updateProduct(editing.id, own as Partial<Product>);
+      toast.success(change || Object.keys(own).length > 0 ? "Product updated" : "Nothing changed");
+      setOpen(false);
+      setDupWarn(null);
+    } finally {
+      setSaving(false);
+    }
   };
   const save = () => {
     if (!draft.name || !draft.expiry) { toast.error("Name and expiry are required"); return; }
@@ -340,7 +412,7 @@ export default function Inventory() {
       const dups = products.filter((p) => p.name.trim().toLowerCase() === name);
       if (dups.length > 0) { setDupWarn(dups); return; }
     }
-    performSave();
+    void performSave();
   };
 
   const onBarcodeScanned = (barcode: string) => {
@@ -383,9 +455,13 @@ export default function Inventory() {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob); a.download = `inventory-${format(new Date(), "yyyy-MM-dd")}.csv`; a.click();
   };
+  // STEP 37d-2: imported stock goes into the branch chosen at the top (not
+  // possible with "All branches"); restocking adds amounts in one change.
   const importCSV = (file: File) => {
+    if (stockLocked) { toast.error("Choose a branch at the top first: imported stock goes into one branch."); return; }
+    const importBranch = stockBranch;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       const text = String(reader.result || "");
       const [head, ...lines] = text.split(/\r?\n/).filter(Boolean);
       const headers = head.split(",").map((s) => s.replace(/(^"|"$)/g, ""));
@@ -421,6 +497,7 @@ export default function Inventory() {
 
       const existingByKey = new Map(products.map((p) => [keyOf(p), p]));
       const toCreate: Omit<Product, "id">[] = [];
+      const restock: { productId: string; qty: number }[] = []; // STEP 37d-2: sent in one change below
       let restockedCount = 0;
       let restockedQty = 0;
       let newBatchCount = 0;
@@ -429,7 +506,7 @@ export default function Inventory() {
         const match = existingByKey.get(key);
         if (match) {
           if (row.quantity > 0) {
-            store.receiveStock(match.id, row.quantity);
+            restock.push({ productId: match.id, qty: row.quantity });
             restockedCount++;
             restockedQty += row.quantity;
           }
@@ -441,18 +518,29 @@ export default function Inventory() {
         }
       });
 
-      if (toCreate.length > 0) store.importProducts(toCreate);
-
       if (toCreate.length === 0 && restockedCount === 0) {
         toast.error("Nothing to import — the file had no usable rows");
         return;
+      }
+      setImporting(true);
+      try {
+        if (restock.length > 0) {
+          const r = await store.receiveStockMany(restock, importBranch?.id, "CSV import");
+          if (!r.ok) { toast.error(`Import stopped — the restocking was not saved: ${r.error}`, { duration: 10000 }); return; }
+        }
+        if (toCreate.length > 0) {
+          const r = await store.importProducts(toCreate, importBranch?.id ?? null);
+          if (!r.ok) { toast.error(r.error, { duration: 10000 }); return; }
+        }
+      } finally {
+        setImporting(false);
       }
       const parts: string[] = [];
       const brandNewCount = toCreate.length - newBatchCount;
       if (brandNewCount > 0) parts.push(`${brandNewCount} new product${brandNewCount === 1 ? "" : "s"} added`);
       if (newBatchCount > 0) parts.push(`${newBatchCount} new batch${newBatchCount === 1 ? "" : "es"} of existing drugs added`);
       if (restockedCount > 0) parts.push(`${restockedCount} batch${restockedCount === 1 ? "" : "es"} restocked (+${restockedQty} total units)`);
-      toast.success(parts.join(" · "));
+      toast.success(parts.join(" · ") + (branch.multi && importBranch ? ` — in ${importBranch.name}` : ""));
     };
     reader.readAsText(file);
   };
@@ -465,6 +553,15 @@ export default function Inventory() {
           <p className="text-sm text-muted-foreground">
             {canEdit ? "Manage products, batches, stock and expiry" : "Products, batches, stock and expiry" /* STEP 34d */}
           </p>
+          {/* STEP 37d-2: which branch's stock is shown */}
+          {branch.multi && (
+            <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Building2 className="h-3.5 w-3.5 shrink-0" />
+              {stockLocked
+                ? "All branches: stock figures are the totals of every branch. Choose a branch at the top to change stock."
+                : stockBranch ? <>Stock, reorder levels and shelf locations of <span className="font-medium text-foreground">{stockBranch.name}</span></> : null}
+            </p>
+          )}
           {!canEdit && ( /* STEP 34d */
             <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
               <Lock className="h-3.5 w-3.5 shrink-0" />
@@ -476,10 +573,16 @@ export default function Inventory() {
         </div>
         <div className="flex flex-wrap gap-2">
           {canEdit && ( /* STEP 34d */
+            stockLocked || importing ? ( /* STEP 37d-2: imported stock goes into one branch */
+              <Button variant="outline" size="sm" disabled title={importing ? "Importing…" : "Choose a branch at the top first"}>
+                <Upload className="mr-2 h-4 w-4" />{importing ? "Importing…" : "Import CSV"}
+              </Button>
+            ) : (
             <label className="cursor-pointer">
-              <input type="file" accept=".csv" className="hidden" onChange={(e) => e.target.files && importCSV(e.target.files[0])} />
+              <input type="file" accept=".csv" className="hidden" onChange={(e) => { if (e.target.files?.[0]) importCSV(e.target.files[0]); e.target.value = ""; }} />
               <Button variant="outline" size="sm" asChild><span><Upload className="mr-2 h-4 w-4" />Import CSV</span></Button>
             </label>
+            )
           )}
           <Button variant="outline" size="sm" onClick={exportCSV}><Download className="mr-2 h-4 w-4" />Export CSV</Button>
           {canEdit && <Button size="sm" onClick={openNew}><Plus className="mr-2 h-4 w-4" />Add Product</Button>}
@@ -781,7 +884,7 @@ export default function Inventory() {
                             >Restore</Button>
                           ) : (
                             <>
-                              <Button size="icon" variant="ghost" title="Receive stock" onClick={() => { setReceiveFor(p); setReceiveQty(p.reorderQuantity || 0); }}><PackagePlus className="h-4 w-4" /></Button>
+                              <Button size="icon" variant="ghost" title={stockLocked ? "Choose a branch at the top to receive stock" : "Receive stock"} disabled={stockLocked /* STEP 37d-2 */} onClick={() => { setReceiveFor(p); setReceiveQty(p.reorderQuantity || 0); }}><PackagePlus className="h-4 w-4" /></Button>
                               <Button size="icon" variant="ghost" title="Edit" onClick={() => openEdit(p)}><Pencil className="h-4 w-4" /></Button>
                               <Button size="icon" variant="ghost" title="Delete" onClick={() => setConfirmDelete(p)}><Trash2 className="h-4 w-4 text-destructive" /></Button>
                             </>
@@ -952,7 +1055,7 @@ export default function Inventory() {
               )}
             </div>
 
-            <Field label="Last restocked" type="date" v={draft.lastRestocked || ""} on={(v) => setDraft({ ...draft, lastRestocked: v })} />
+            <Field label="Last restocked" type="date" v={draft.lastRestocked || ""} on={(v) => setDraft({ ...draft, lastRestocked: v })} locked={stockLocked} />
             <div>
               <Label>Therapeutic Category</Label>
               <Select
@@ -1023,9 +1126,19 @@ export default function Inventory() {
                 </div>
               )}
             </div>
-            <Field label="Quantity in stock" type="number" v={String(draft.quantity)} on={(v) => setDraft({ ...draft, quantity: +v })} />
-            <Field label="Reorder Level" type="number" v={String(draft.reorderLevel)} on={(v) => setDraft({ ...draft, reorderLevel: +v })} />
-            <Field label="Reorder Quantity" type="number" v={String(draft.reorderQuantity)} on={(v) => setDraft({ ...draft, reorderQuantity: +v })} />
+            {/* STEP 37d-2: these figures are the chosen branch's (locked with "All branches") */}
+            {branch.multi && (
+              <p className="col-span-2 flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground">
+                <Building2 className="h-3.5 w-3.5 shrink-0" />
+                {stockLocked
+                  ? (editing ? "Stock, reorder levels, shelf location and last restocked are per branch: choose a branch at the top to change them. Other details apply to every branch."
+                             : "With \"All branches\" the product is added with no stock. Choose a branch at the top to add it with stock there.")
+                  : <>Stock, reorder levels, shelf location and last restocked below are for <span className="font-medium text-foreground">{stockBranch?.name}</span>. Other details apply to every branch.</>}
+              </p>
+            )}
+            <Field label="Quantity in stock" type="number" v={String(stockLocked && !editing ? 0 : draft.quantity)} on={(v) => setDraft({ ...draft, quantity: +v })} locked={stockLocked} />
+            <Field label="Reorder Level" type="number" v={String(draft.reorderLevel)} on={(v) => setDraft({ ...draft, reorderLevel: +v })} locked={stockLocked && !!editing} />
+            <Field label="Reorder Quantity" type="number" v={String(draft.reorderQuantity)} on={(v) => setDraft({ ...draft, reorderQuantity: +v })} locked={stockLocked && !!editing} />
             <Field label="Cost price (₦)" type="number" v={draft.costPrice != null ? String(draft.costPrice) : ""} on={(v) => setDraft({ ...draft, costPrice: +v })} disabled={draft.costPrice == null} />
             <Field label="Selling price (₦)" type="number" v={String(draft.sellingPrice)} on={(v) => setDraft({ ...draft, sellingPrice: +v })} />
             <div>
@@ -1066,16 +1179,19 @@ export default function Inventory() {
               <div className="mt-1 grid grid-cols-3 gap-2">
                 <Input
                   placeholder="Aisle (e.g. A3)"
+                  disabled={stockLocked && !!editing /* STEP 37d-2 */}
                   value={draft.shelfAisle || ""}
                   onChange={(e) => setDraft({ ...draft, shelfAisle: e.target.value })}
                 />
                 <Input
                   placeholder="Shelf (e.g. S2)"
+                  disabled={stockLocked && !!editing /* STEP 37d-2 */}
                   value={draft.shelfShelf || ""}
                   onChange={(e) => setDraft({ ...draft, shelfShelf: e.target.value })}
                 />
                 <Input
                   placeholder="Bin (e.g. B1)"
+                  disabled={stockLocked && !!editing /* STEP 37d-2 */}
                   value={draft.shelfBin || ""}
                   onChange={(e) => setDraft({ ...draft, shelfBin: e.target.value })}
                 />
@@ -1143,10 +1259,10 @@ export default function Inventory() {
                 the button stays disabled (save() also refuses, as a backstop). */}
             <Button
               onClick={save}
-              disabled={!editing && !(draft.manufacturer || "").trim()}
+              disabled={saving || (!editing && !(draft.manufacturer || "").trim()) /* STEP 37d-2: + saving */}
               title={!editing && !(draft.manufacturer || "").trim() ? "Enter the manufacturer first" : undefined}
             >
-              {editing ? "Save changes" : "Add product"}
+              {saving ? "Saving…" : editing ? "Save changes" : "Add product"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1156,13 +1272,25 @@ export default function Inventory() {
         <DialogContent className="max-w-md">
           <DialogHeader><DialogTitle>Receive stock — {receiveFor?.name}</DialogTitle></DialogHeader>
           <div className="space-y-2">
+            {branch.multi && stockBranch && ( /* STEP 37d-2 */
+              <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Building2 className="h-3.5 w-3.5" />Into <span className="font-medium text-foreground">{stockBranch.name}</span></p>
+            )}
             <Label>Quantity received</Label>
-            <Input type="number" value={receiveQty} onChange={(e) => setReceiveQty(+e.target.value)} />
+            <Input type="number" min={1} value={receiveQty} onChange={(e) => setReceiveQty(Math.floor(+e.target.value) || 0)} />
             <div className="text-xs text-muted-foreground">Current: {receiveFor?.quantity} · New total: {(receiveFor?.quantity || 0) + receiveQty}</div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setReceiveFor(null)}>Cancel</Button>
-            <Button onClick={() => { if (receiveFor && receiveQty > 0) { store.receiveStock(receiveFor.id, receiveQty); toast.success("Stock received"); setReceiveFor(null); } }}>Confirm</Button>
+            <Button variant="outline" onClick={() => setReceiveFor(null)} disabled={receiving}>Cancel</Button>
+            {/* STEP 37d-2: waits for the database; the amount is ADDED to that branch's stock */}
+            <Button disabled={receiving || receiveQty <= 0} onClick={async () => {
+              if (!receiveFor || receiveQty <= 0 || receiving) return;
+              setReceiving(true);
+              const r = await store.receiveStock(receiveFor.id, receiveQty, stockBranch?.id);
+              setReceiving(false);
+              if (!r.ok) { toast.error(`Stock not received: ${r.error}`, { duration: 10000 }); return; }
+              toast.success(branch.multi && stockBranch ? `Stock received in ${stockBranch.name}` : "Stock received");
+              setReceiveFor(null);
+            }}>{receiving ? "Saving…" : "Confirm"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1227,7 +1355,7 @@ export default function Inventory() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Go back</AlertDialogCancel>
-            <AlertDialogAction onClick={performSave}>Add anyway</AlertDialogAction>
+            <AlertDialogAction onClick={() => { void performSave(); }}>Add anyway</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -1255,12 +1383,15 @@ export default function Inventory() {
   );
 }
 
-function Field({ label, v, on, type = "text", disabled }: { label: string; v: string; on: (v: string) => void; type?: string; disabled?: boolean }) {
+// STEP 37d-2: locked = shown but not editable here (a branch figure while "All
+// branches" is chosen); disabled = hidden from this person (e.g. cost price)
+function Field({ label, v, on, type = "text", disabled, locked }: { label: string; v: string; on: (v: string) => void; type?: string; disabled?: boolean; locked?: boolean }) {
   return (
     <div>
       <Label>{label}</Label>
-      <Input type={type} value={v} onChange={(e) => on(e.target.value)} disabled={disabled}
-        className={disabled ? "opacity-40 cursor-not-allowed" : ""} placeholder={disabled ? "Hidden" : ""} />
+      <Input type={type} value={v} onChange={(e) => on(e.target.value)} disabled={disabled || locked}
+        className={disabled ? "opacity-40 cursor-not-allowed" : locked ? "cursor-not-allowed" : ""} placeholder={disabled ? "Hidden" : ""}
+        title={locked ? "Choose a branch at the top to change this" : undefined} />
     </div>
   );
 }
