@@ -102,6 +102,74 @@ function rankNemlResults<T extends { name: string }>(rows: T[], words: string[])
   return [...rows].sort((a, b) => score(a) - score(b) || a.name.localeCompare(b.name) || srcRank(a) - srcRank(b));
 }
 
+// STEP 37d-2b: CSV import helpers. The headings the template uses (also the
+// Export CSV headings), the other ways people write them, and how values are read.
+const CSV_HEADERS = ["name","generic","nafdac","batch","expiry","quantity","reorderLevel","reorderQuantity","packSize","lastRestocked","costPrice","sellingPrice","supplier","category","barcode","controlled","shelfAisle","shelfShelf","shelfBin","manufacturer","countryOfSource"] as const;
+const csvKey = (h: string) => h.replace(/^\uFEFF/, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const CSV_ALIASES: Record<string, string> = (() => {
+  const m: Record<string, string> = {};
+  for (const h of CSV_HEADERS) m[csvKey(h)] = h;
+  const more: Record<string, string[]> = {
+    name: ["productname", "brandname", "product", "drug", "drugname", "item", "itemname"],
+    generic: ["genericname"],
+    nafdac: ["nafdacno", "nafdacnumber", "nafdacregno", "nafdacregistrationno", "nafdacregistrationnumber", "nafdacreg"],
+    batch: ["batchno", "batchnumber", "lot", "lotno", "lotnumber", "batchlot", "batchlotno"],
+    expiry: ["expirydate", "exp", "expdate", "expires", "expiration", "expirationdate"],
+    quantity: ["qty", "quantityreceived", "stock", "quantityinstock"],
+    reorderQuantity: ["reorderqty"],
+    packSize: ["pack"],
+    costPrice: ["cost", "costprice"],
+    sellingPrice: ["price", "sellprice", "retailprice", "sellingpricengn", "pricengn"],
+    shelfAisle: ["aisle"],
+    shelfShelf: ["shelf"],
+    shelfBin: ["bin"],
+    countryOfSource: ["country", "countryoforigin"],
+  };
+  for (const [f, list] of Object.entries(more)) for (const a of list) m[a] = f;
+  return m;
+})();
+const CSV_NUMBERS = new Set(["quantity", "reorderLevel", "reorderQuantity", "costPrice", "sellingPrice"]);
+const CSV_LABEL: Record<string, string> = {
+  quantity: "quantity", reorderLevel: "reorder level", reorderQuantity: "reorder quantity", costPrice: "cost price",
+  sellingPrice: "selling price", expiry: "expiry", lastRestocked: "last restocked",
+};
+// a number written with or without ₦, NGN, commas or spaces; null = not a number
+function csvNumber(v: string): number | null {
+  const t = v.replace(/^ngn/i, "").replace(/[₦,\s]/g, "");
+  if (!/^\d+(\.\d+)?$/.test(t)) return null;
+  return Number(t);
+}
+// a date as YYYY-MM-DD, or null when it is not a real date. Accepts 2028-06-30,
+// 2028/06/30, and day first as written in Nigeria: 30/06/2028, 30-06-2028,
+// 30.06.2028, 30/06/28. A month only (06/2028 or 2028-06, as on many packs)
+// means the last day of that month.
+function csvDate(v: string): string | null {
+  const t = v.trim();
+  const ok = (y: number, mo: number, d: number) => {
+    if (y < 100) y += 2000;
+    if (mo < 1 || mo > 12 || d < 1 || y < 1990 || y > 2100) return null;
+    const last = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+    if (d > last) return null;
+    return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  };
+  const lastDay = (y: number, mo: number) => (mo >= 1 && mo <= 12 ? ok(y, mo, new Date(Date.UTC(y < 100 ? y + 2000 : y, mo, 0)).getUTCDate()) : null);
+  let m = t.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (m) return ok(+m[1], +m[2], +m[3]);
+  m = t.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$/);
+  if (m) return ok(+m[3], +m[2], +m[1]);
+  m = t.match(/^(\d{1,2})[-/.](\d{4})$/);
+  if (m) return lastDay(+m[2], +m[1]);
+  m = t.match(/^(\d{4})[-/.](\d{1,2})$/);
+  if (m) return lastDay(+m[1], +m[2]);
+  return null;
+}
+type ImportPlan = {
+  fileName: string; branchId?: string; branchName?: string;
+  toCreate: Omit<Product, "id">[]; restock: { productId: string; qty: number }[];
+  restockedQty: number; newBatchCount: number; mergedRows: number; noCategory: number; expired: number;
+  problems: string[]; sample: Omit<Product, "id">[];
+};
+
 // STEP 37d-2: the figures kept per branch (stock, reorder level and quantity,
 // shelf location, last restocked) and a comparison that treats empty values alike
 const BRANCH_KEYS = new Set<string>(["quantity", "reorderLevel", "reorderQuantity", "shelfAisle", "shelfShelf", "shelfBin", "lastRestocked"]);
@@ -142,10 +210,13 @@ export default function Inventory() {
   const [draft, setDraft] = useState<Omit<Product, "id">>(empty);
   const [open, setOpen] = useState(false);
   const [receiveFor, setReceiveFor] = useState<Product | null>(null);
+  // STEP 37d-2b: the entry a "new batch" was started from (null = a normal Add / Edit)
+  const [newBatchOf, setNewBatchOf] = useState<Product | null>(null);
   const [receiveQty, setReceiveQty] = useState(0);
   const [receiving, setReceiving] = useState(false); // STEP 37d-2
   const [saving, setSaving] = useState(false);       // STEP 37d-2
   const [importing, setImporting] = useState(false); // STEP 37d-2
+  const [importPlan, setImportPlan] = useState<ImportPlan | null>(null); // STEP 37d-2b: the preview
   const [confirmDelete, setConfirmDelete] = useState<Product | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
@@ -320,13 +391,36 @@ export default function Inventory() {
   useEffect(() => { setPage(1); }, [q, cat, filter, supFilter, expFilter, moveFilter, showArchived]);
 
   const openNew = () => {
-    setEditing(null); setDraft(empty); setSelectedNeml(null);
+    setEditing(null); setNewBatchOf(null); setDraft(empty); setSelectedNeml(null); // STEP 37d-2b: + setNewBatchOf
     setNemlResults([]); setNemlOpen(false); setNewCat(""); // STEP 25d
     setOpen(true);
   };
   const openEdit = (p: Product) => {
-    setEditing(p); setDraft({ ...p, itemType: p.itemType || "pharmaceutical" });
+    setEditing(p); setNewBatchOf(null); setDraft({ ...p, itemType: p.itemType || "pharmaceutical" }); // STEP 37d-2b: + setNewBatchOf
     setSelectedNeml(null); setNemlResults([]); setNemlOpen(false); setNewCat(""); // STEP 25d
+    setOpen(true);
+  };
+  // STEP 37d-2b: a new batch (or a different expiry) of a drug already in the
+  // list is its own entry, so each batch keeps its own expiry (expiry alerts,
+  // disposal report, Poisons Register). The form opens with the drug's details
+  // copied from the entry; batch, expiry and quantity are left for the person.
+  // Its stock goes into the branch chosen at the top, as for any new product.
+  const openNewBatch = (p: Product) => {
+    setReceiveFor(null);
+    setEditing(null);
+    setNewBatchOf(p);
+    setDraft({
+      ...empty,
+      name: p.name, generic: p.generic, nafdac: p.nafdac, packSize: p.packSize,
+      costPrice: p.costPrice ?? empty.costPrice, sellingPrice: p.sellingPrice,
+      supplier: p.supplier, supplierId: p.supplierId, category: p.category, description: p.description,
+      controlled: p.controlled, barcode: p.barcode, nemlDrugId: p.nemlDrugId, itemType: p.itemType || "pharmaceutical",
+      manufacturer: p.manufacturer || "", countryOfSource: p.countryOfSource || "",
+      reorderLevel: p.reorderLevel, reorderQuantity: p.reorderQuantity,
+      shelfAisle: p.shelfAisle || "", shelfShelf: p.shelfShelf || "", shelfBin: p.shelfBin || "",
+      batch: "", expiry: "", quantity: 0, lastRestocked: format(new Date(), "yyyy-MM-dd"),
+    });
+    setSelectedNeml(null); setNemlResults([]); setNemlOpen(false); setNewCat("");
     setOpen(true);
   };
   // STEP 37d-2: a change is saved in two parts: the product's own details
@@ -344,7 +438,9 @@ export default function Inventory() {
     if (!editing) {
       store.addProduct(stockLocked ? { ...final, quantity: 0 } : final, stockBranch?.id ?? null);
       toast.success(stockLocked ? "Product added with no stock. Choose a branch at the top to receive its stock."
+        : newBatchOf ? `New batch added${branch.multi && stockBranch ? ` in ${stockBranch.name}` : ""}` // STEP 37d-2b
         : branch.multi && stockBranch ? `Product added — its stock is in ${stockBranch.name}` : "Product added");
+      setNewBatchOf(null);
       setOpen(false);
       setDupWarn(null);
       return;
@@ -409,7 +505,15 @@ export default function Inventory() {
     }
     if (!editing) {
       const name = draft.name.trim().toLowerCase();
-      const dups = products.filter((p) => p.name.trim().toLowerCase() === name);
+      const batch = (draft.batch || "").trim().toLowerCase();
+      // STEP 37d-2b: a new batch must differ from the entry it was started from
+      if (newBatchOf && batch === (newBatchOf.batch || "").trim().toLowerCase() && (draft.expiry || "") === (newBatchOf.expiry || "")) {
+        toast.error("This is the same batch and expiry as the existing entry. Close this form and use Receive stock on that entry instead.", { duration: 10000 });
+        return;
+      }
+      // STEP 37d-2b: for a new batch, warn only when that batch number is already in the list
+      const dups = products.filter((p) => p.name.trim().toLowerCase() === name
+        && (!newBatchOf || (batch !== "" && (p.batch || "").trim().toLowerCase() === batch)));
       if (dups.length > 0) { setDupWarn(dups); return; }
     }
     void performSave();
@@ -448,35 +552,76 @@ export default function Inventory() {
   };
 
   const exportCSV = () => {
-    const headers = ["name","generic","nafdac","batch","expiry","quantity","reorderLevel","reorderQuantity","packSize","lastRestocked","costPrice","sellingPrice","supplier","category","barcode","controlled","shelfAisle","shelfShelf","shelfBin","manufacturer","countryOfSource"];
+    const headers = [...CSV_HEADERS]; // STEP 37d-2b: the same headings as the template
     const rows = products.map((p) => headers.map((h) => JSON.stringify((p as any)[h] ?? "")).join(","));
     const csv = [headers.join(","), ...rows].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob); a.download = `inventory-${format(new Date(), "yyyy-MM-dd")}.csv`; a.click();
   };
-  // STEP 37d-2: imported stock goes into the branch chosen at the top (not
-  // possible with "All branches"); restocking adds amounts in one change.
+  // STEP 37d-2b: CSV import in two stages. (1) The file is read and EVERY row is
+  // checked: headings in any usual form ("Expiry date", "Selling price", ...),
+  // dates as written in Nigeria (30/06/2028 = 30 June), prices with ₦ or commas.
+  // (2) A preview says what will happen. Nothing is saved while any row has a
+  // problem, so a file is never half-imported (importing it again after a fix
+  // would otherwise add the good rows' stock twice). Imported stock goes into
+  // the branch chosen at the top (not possible with "All branches").
   const importCSV = (file: File) => {
     if (stockLocked) { toast.error("Choose a branch at the top first: imported stock goes into one branch."); return; }
     const importBranch = stockBranch;
     const reader = new FileReader();
-    reader.onload = async () => {
+    reader.onload = () => {
       const text = String(reader.result || "");
-      const [head, ...lines] = text.split(/\r?\n/).filter(Boolean);
-      const headers = head.split(",").map((s) => s.replace(/(^"|"$)/g, ""));
-      const rows = lines.map((ln) => {
-        const cols = ln.match(/(\"([^\"]|\"\")*\"|[^,]*)(,|$)/g)?.map((c) => c.replace(/,$/,"").replace(/^\"|\"$/g,"").replace(/""/g,'"')) || [];
-        const obj: any = { ...empty };
-        headers.forEach((h, i) => obj[h] = cols[i] ?? "");
-        ["quantity","reorderLevel","reorderQuantity","costPrice","sellingPrice"].forEach((k) => obj[k] = Number(obj[k]) || 0);
-        if (headers.includes("controlled")) {
-          obj.controlled = ["true", "1", "yes"].includes(String(obj.controlled).trim().toLowerCase());
-        } else {
-          obj.controlled = obj.category === "Controlled Substances";
-        }
-        return obj as Omit<Product, "id">;
-      });
+      const allLines = text.split(/\r?\n/);
+      const headLine = allLines.findIndex((l) => l.trim() !== "");
+      if (headLine < 0) { toast.error("The file is empty"); return; }
+      const splitCsv = (ln: string) =>
+        (ln.match(/("([^"]|"")*"|[^,]*)(,|$)/g) || []).map((c) => c.replace(/,$/, "").replace(/^"|"$/g, "").replace(/""/g, '"'));
+      const fields = splitCsv(allLines[headLine]).map((h) => CSV_ALIASES[csvKey(h)] ?? null);
+      if (!fields.includes("name")) {
+        toast.error("The file has no \"name\" column. Start from the CSV template (button next to Import CSV) and keep its headings.", { duration: 10000 });
+        return;
+      }
+      const problems: string[] = [];
+      const rows: { row: Omit<Product, "id">; line: number }[] = [];
+      let noCategory = 0;
+      for (let i = headLine + 1; i < allLines.length; i++) {
+        const cols = splitCsv(allLines[i]).map((c) => c.trim());
+        if (cols.every((c) => c === "")) continue; // a blank row
+        const line = i + 1;
+        const r: any = { ...empty, category: "", packSize: "", costPrice: 0, sellingPrice: 0 }; // no made-up category or pack size
+        let controlled: boolean | undefined;
+        let dateBad = false;
+        const bad = (msg: string) => problems.push(`Row ${line}: ${msg}`);
+        fields.forEach((f, j) => {
+          if (!f) return;
+          const v = cols[j] ?? "";
+          if (CSV_NUMBERS.has(f)) {
+            if (v === "") return;
+            const n = csvNumber(v);
+            if (n === null || n < 0 || ((f === "quantity" || f === "reorderLevel" || f === "reorderQuantity") && !Number.isInteger(n))) bad(`${CSV_LABEL[f]} "${v}" is not a valid number`);
+            else r[f] = n;
+          } else if (f === "expiry" || f === "lastRestocked") {
+            if (v === "") return;
+            const d = csvDate(v);
+            if (!d) { bad(`${CSV_LABEL[f]} "${v}" is not a real date (write 2028-06-30 or 30/06/2028)`); if (f === "expiry") dateBad = true; }
+            else r[f] = d;
+          } else if (f === "controlled") {
+            const t = v.toLowerCase();
+            if (t === "") return;
+            if (["yes", "y", "true", "1"].includes(t)) controlled = true;
+            else if (["no", "n", "false", "0"].includes(t)) controlled = false;
+            else bad(`controlled "${v}" must be yes or no`);
+          } else {
+            r[f] = v;
+          }
+        });
+        if (!String(r.name || "").trim()) { bad("the name is missing"); continue; }
+        if (!r.expiry && !dateBad) bad(`the expiry date of ${r.name} is missing`);
+        if (!r.category) { r.category = "Others"; noCategory++; }
+        r.controlled = controlled ?? r.category === "Controlled Substances";
+        rows.push({ row: r as Omit<Product, "id">, line });
+      }
       const keyOf = (p: { name: string; batch?: string; expiry?: string }) => {
         const name = p.name.trim().toLowerCase();
         const batch = (p.batch || "").trim().toLowerCase();
@@ -487,27 +632,26 @@ export default function Inventory() {
       };
 
       const grouped = new Map<string, Omit<Product, "id">>();
-      for (const row of rows) {
-        if (!row.name?.trim()) continue;
+      let mergedRows = 0;
+      for (const { row } of rows) {
         const key = keyOf(row);
         const existing = grouped.get(key);
-        if (existing) existing.quantity += row.quantity;
+        if (existing) { existing.quantity += row.quantity; mergedRows++; }
         else grouped.set(key, { ...row });
       }
 
       const existingByKey = new Map(products.map((p) => [keyOf(p), p]));
       const toCreate: Omit<Product, "id">[] = [];
       const restock: { productId: string; qty: number }[] = []; // STEP 37d-2: sent in one change below
-      let restockedCount = 0;
       let restockedQty = 0;
       let newBatchCount = 0;
-
+      let expired = 0;
       grouped.forEach((row, key) => {
+        if (row.expiry && row.expiry < format(new Date(), "yyyy-MM-dd")) expired++;
         const match = existingByKey.get(key);
         if (match) {
           if (row.quantity > 0) {
             restock.push({ productId: match.id, qty: row.quantity });
-            restockedCount++;
             restockedQty += row.quantity;
           }
         } else {
@@ -517,32 +661,48 @@ export default function Inventory() {
           }
         }
       });
-
-      if (toCreate.length === 0 && restockedCount === 0) {
+      if (problems.length === 0 && toCreate.length === 0 && restock.length === 0) {
         toast.error("Nothing to import — the file had no usable rows");
         return;
       }
-      setImporting(true);
-      try {
-        if (restock.length > 0) {
-          const r = await store.receiveStockMany(restock, importBranch?.id, "CSV import");
-          if (!r.ok) { toast.error(`Import stopped — the restocking was not saved: ${r.error}`, { duration: 10000 }); return; }
-        }
-        if (toCreate.length > 0) {
-          const r = await store.importProducts(toCreate, importBranch?.id ?? null);
-          if (!r.ok) { toast.error(r.error, { duration: 10000 }); return; }
-        }
-      } finally {
-        setImporting(false);
-      }
-      const parts: string[] = [];
-      const brandNewCount = toCreate.length - newBatchCount;
-      if (brandNewCount > 0) parts.push(`${brandNewCount} new product${brandNewCount === 1 ? "" : "s"} added`);
-      if (newBatchCount > 0) parts.push(`${newBatchCount} new batch${newBatchCount === 1 ? "" : "es"} of existing drugs added`);
-      if (restockedCount > 0) parts.push(`${restockedCount} batch${restockedCount === 1 ? "" : "es"} restocked (+${restockedQty} total units)`);
-      toast.success(parts.join(" · ") + (branch.multi && importBranch ? ` — in ${importBranch.name}` : ""));
+      setImportPlan({
+        fileName: file.name, branchId: importBranch?.id, branchName: branch.multi ? importBranch?.name : undefined,
+        toCreate, restock, restockedQty, newBatchCount, mergedRows, noCategory, expired, problems,
+        sample: rows.slice(0, 5).map(({ row }) => row),
+      });
     };
     reader.readAsText(file);
+  };
+  // STEP 37d-2b: stage 2, after the person has seen the preview
+  const runImport = async () => {
+    const plan = importPlan;
+    if (!plan || importing || plan.problems.length > 0) return;
+    setImporting(true);
+    try {
+      if (plan.restock.length > 0) {
+        const r = await store.receiveStockMany(plan.restock, plan.branchId, "CSV import");
+        if (!r.ok) { toast.error(`Import stopped — nothing was saved: ${r.error}`, { duration: 10000 }); return; }
+      }
+      if (plan.toCreate.length > 0) {
+        const r = await store.importProducts(plan.toCreate, plan.branchId ?? null);
+        if (!r.ok) { toast.error(plan.restock.length > 0 ? `The restocking was saved, but the new products were not: ${r.error}` : r.error, { duration: 10000 }); return; }
+      }
+      const parts: string[] = [];
+      const brandNewCount = plan.toCreate.length - plan.newBatchCount;
+      if (brandNewCount > 0) parts.push(`${brandNewCount} new product${brandNewCount === 1 ? "" : "s"} added`);
+      if (plan.newBatchCount > 0) parts.push(`${plan.newBatchCount} new batch${plan.newBatchCount === 1 ? "" : "es"} of existing drugs added`);
+      if (plan.restock.length > 0) parts.push(`${plan.restock.length} batch${plan.restock.length === 1 ? "" : "es"} restocked (+${plan.restockedQty} total units)`);
+      toast.success(parts.join(" · ") + (plan.branchName ? ` — in ${plan.branchName}` : ""));
+      setImportPlan(null);
+    } finally {
+      setImporting(false);
+    }
+  };
+  // STEP 37d-2b: an empty file with the headings the import reads
+  const downloadTemplate = () => {
+    const blob = new Blob([CSV_HEADERS.join(",") + "\r\n"], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = "pharmaguard_inventory_template.csv"; a.click();
   };
 
   return (
@@ -584,6 +744,7 @@ export default function Inventory() {
             </label>
             )
           )}
+          {canEdit && <Button variant="outline" size="sm" onClick={downloadTemplate} title="An empty CSV file with the headings Import CSV reads (STEP 37d-2b)"><Download className="mr-2 h-4 w-4" />CSV template</Button>}
           <Button variant="outline" size="sm" onClick={exportCSV}><Download className="mr-2 h-4 w-4" />Export CSV</Button>
           {canEdit && <Button size="sm" onClick={openNew}><Plus className="mr-2 h-4 w-4" />Add Product</Button>}
         </div>
@@ -933,7 +1094,14 @@ export default function Inventory() {
       {/* Add / Edit Product Dialog */}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
-          <DialogHeader><DialogTitle>{editing ? "Edit Product" : "Add Product"}</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>{editing ? "Edit Product" : newBatchOf ? `Add new batch — ${newBatchOf.name}` : "Add Product"}</DialogTitle></DialogHeader>
+          {/* STEP 37d-2b */}
+          {!editing && newBatchOf && (
+            <p className="-mt-2 mb-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+              The drug's details are copied from the existing entry (batch {newBatchOf.batch || "—"}, expiry {hasExpiry(newBatchOf) ? format(new Date(newBatchOf.expiry), "dd MMM yyyy") : "none"}).
+              Enter the <span className="font-medium text-foreground">new batch number, expiry date and quantity received</span>, and check the prices.
+            </p>
+          )}
 
           <div className="mb-3 flex items-center gap-2 rounded-lg border bg-muted/20 p-1">
             <button
@@ -1268,6 +1436,51 @@ export default function Inventory() {
         </DialogContent>
       </Dialog>
 
+      {/* STEP 37d-2b: what the CSV import will do, before anything is saved */}
+      <Dialog open={!!importPlan} onOpenChange={(o) => { if (!o && !importing) setImportPlan(null); }}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader><DialogTitle>Import {importPlan?.fileName}</DialogTitle></DialogHeader>
+          {importPlan && (importPlan.problems.length > 0 ? (
+            <div className="space-y-2 text-sm">
+              <p className="font-medium text-destructive">{importPlan.problems.length} problem{importPlan.problems.length === 1 ? "" : "s"} in the file. Nothing is imported until the file is fixed.</p>
+              <ul className="max-h-60 list-disc space-y-0.5 overflow-y-auto rounded-md border bg-muted/30 py-2 pl-6 pr-2 text-xs">
+                {importPlan.problems.slice(0, 30).map((p, i) => <li key={i}>{p}</li>)}
+                {importPlan.problems.length > 30 && <li>… and {importPlan.problems.length - 30} more</li>}
+              </ul>
+              <p className="text-xs text-muted-foreground">Row numbers are as in Excel or Google Sheets (row 1 = the headings). Fix the file, save it as CSV and import it again.</p>
+            </div>
+          ) : (
+            <div className="space-y-2 text-sm">
+              {importPlan.branchName && <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Building2 className="h-3.5 w-3.5" />Into <span className="font-medium text-foreground">{importPlan.branchName}</span></p>}
+              <ul className="list-disc space-y-0.5 pl-5">
+                {importPlan.toCreate.length > 0 && <li>{importPlan.toCreate.length} new entr{importPlan.toCreate.length === 1 ? "y" : "ies"}{importPlan.newBatchCount > 0 ? ` (${importPlan.newBatchCount} of them new batches of drugs already in the list)` : ""}</li>}
+                {importPlan.restock.length > 0 && <li>{importPlan.restock.length} existing batch{importPlan.restock.length === 1 ? "" : "es"} restocked (+{importPlan.restockedQty} units added to their stock)</li>}
+                {importPlan.mergedRows > 0 && <li>{importPlan.mergedRows} row{importPlan.mergedRows === 1 ? " repeats" : "s repeat"} a batch already in the file: the quantities are added together</li>}
+                {importPlan.noCategory > 0 && <li className="text-warning">{importPlan.noCategory} row{importPlan.noCategory === 1 ? " has" : "s have"} no category: filed under Others</li>}
+                {importPlan.expired > 0 && <li className="text-destructive">{importPlan.expired} batch{importPlan.expired === 1 ? " has" : "es have"} already expired: they cannot be sold and will show in expiry alerts</li>}
+              </ul>
+              <div className="rounded-md border bg-muted/30 p-2 text-xs">
+                <p className="mb-1 text-muted-foreground">Check that the dates were read correctly (day first: 01/09/2027 = 1 September 2027):</p>
+                {importPlan.sample.map((r, i) => (
+                  <div key={i} className="flex flex-wrap gap-x-3">
+                    <span className="font-medium">{r.name}</span>
+                    <span>Batch {r.batch || "—"}</span>
+                    <span>Expiry {r.expiry ? format(new Date(r.expiry), "dd MMM yyyy") : "—"}</span>
+                    <span>Qty {r.quantity}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setImportPlan(null)} disabled={importing}>{importPlan && importPlan.problems.length > 0 ? "Close" : "Cancel"}</Button>
+            {importPlan && importPlan.problems.length === 0 && (
+              <Button onClick={() => { void runImport(); }} disabled={importing}>{importing ? "Importing…" : "Import"}</Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={!!receiveFor} onOpenChange={(o) => !o && setReceiveFor(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader><DialogTitle>Receive stock — {receiveFor?.name}</DialogTitle></DialogHeader>
@@ -1275,10 +1488,20 @@ export default function Inventory() {
             {branch.multi && stockBranch && ( /* STEP 37d-2 */
               <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Building2 className="h-3.5 w-3.5" />Into <span className="font-medium text-foreground">{stockBranch.name}</span></p>
             )}
+            {/* STEP 37d-2b: Receive stock adds to THIS batch only */}
+            <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs">
+              <div>Batch <span className="font-medium">{receiveFor?.batch || "—"}</span> · Expiry <span className="font-medium">{receiveFor && hasExpiry(receiveFor) ? format(new Date(receiveFor.expiry), "dd MMM yyyy") : "none"}</span></div>
+              <div className="mt-0.5 text-muted-foreground">Only for more packs of this same batch and expiry.</div>
+            </div>
             <Label>Quantity received</Label>
             <Input type="number" min={1} value={receiveQty} onChange={(e) => setReceiveQty(Math.floor(+e.target.value) || 0)} />
             <div className="text-xs text-muted-foreground">Current: {receiveFor?.quantity} · New total: {(receiveFor?.quantity || 0) + receiveQty}</div>
           </div>
+          {/* STEP 37d-2b: a different batch or expiry becomes its own entry */}
+          <Button variant="link" size="sm" className="h-auto justify-start px-0 text-xs" disabled={receiving}
+            onClick={() => { if (receiveFor) openNewBatch(receiveFor); }}>
+            New batch or a different expiry? Add it as a new batch →
+          </Button>
           <DialogFooter>
             <Button variant="outline" onClick={() => setReceiveFor(null)} disabled={receiving}>Cancel</Button>
             {/* STEP 37d-2: waits for the database; the amount is ADDED to that branch's stock */}
@@ -1346,10 +1569,16 @@ export default function Inventory() {
                       <span>Batch: <span className="font-medium">{p.batch || "—"}</span></span>
                       <span>Expiry: <span className="font-medium">{p.expiry || "—"}</span></span>
                       <span>Stock: <span className="font-medium">{p.quantity}</span></span>
+                      {/* STEP 37d-2b */}
+                      {(draft.batch || "").trim() !== "" && (p.batch || "").trim().toLowerCase() === (draft.batch || "").trim().toLowerCase() && (
+                        <span className="font-medium text-warning">same batch number</span>
+                      )}
                     </div>
                   ))}
                 </div>
-                <p className="text-xs">If this is the same drug, use <span className="font-medium">Receive Stock</span> instead of creating a new entry.</p>
+                {/* STEP 37d-2b: which way to go depends on the batch and expiry */}
+                <p className="text-xs"><span className="font-medium">Same batch and expiry?</span> Go back and use <span className="font-medium">Receive stock</span> on that entry.</p>
+                <p className="text-xs"><span className="font-medium">A new batch or a different expiry?</span> Choose <span className="font-medium">Add anyway</span>: it becomes its own entry with its own expiry, so expiry alerts stay right.</p>
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
