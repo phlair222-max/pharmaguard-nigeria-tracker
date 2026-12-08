@@ -13,6 +13,7 @@ import { toast } from "sonner";
 import { store, useStore, usePlan } from "@/lib/store";
 import { useTheme } from "next-themes";
 import HeaderTicker from "./HeaderTicker";
+import { BranchPicker } from "@/components/BranchPicker"; // STEP 37d-2
 import { canAccessPage, resolveEffectiveRole, type PageKey } from "@/lib/permissions";
 
 const ADMIN_EMAIL = "phlair222@gmail.com";
@@ -329,6 +330,8 @@ export default function AppLayout() {
             <div className="min-w-0 flex-1 overflow-hidden">
               <HeaderTicker />
             </div>
+            {/* STEP 37d-2: the branch picker (only when the pharmacy has more than one open branch) */}
+            <BranchPicker />
             <ThemeToggle />
           </header>
           {/* min-h-0 added: flex-1 alone does NOT cap a flex child's height —
