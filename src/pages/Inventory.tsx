@@ -22,6 +22,7 @@ import { format } from "date-fns";
 import { cn } from "@/lib/utils";
 import { BarcodeScanner } from "@/components/BarcodeScanner";
 import { ExpiryScanner } from "@/components/ExpiryScanner";
+import { parseScan, sameBarcode, sameBatch } from "@/lib/gs1"; // STEP 37d-2c
 import { supabase } from "@/integrations/supabase/client";
 import { resolveEffectiveRole, canEditProducts } from "@/lib/permissions"; // STEP 34d
 
@@ -217,6 +218,10 @@ export default function Inventory() {
   const [saving, setSaving] = useState(false);       // STEP 37d-2
   const [importing, setImporting] = useState(false); // STEP 37d-2
   const [importPlan, setImportPlan] = useState<ImportPlan | null>(null); // STEP 37d-2b: the preview
+  // STEP 37d-2c: "Scan to receive" (a USB / Bluetooth scanner types into the box; or the phone camera)
+  const [scanReceiveOpen, setScanReceiveOpen] = useState(false);
+  const [scanReceiveCamera, setScanReceiveCamera] = useState(false);
+  const [scanText, setScanText] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<Product | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
@@ -519,20 +524,79 @@ export default function Inventory() {
     void performSave();
   };
 
+  // STEP 37d-2c: the square GS1 code also gives the batch and expiry, filled
+  // in when those fields are still empty (the barcode saved is the product number)
   const onBarcodeScanned = (barcode: string) => {
-    setDraft((d) => ({ ...d, barcode }));
-    toast.success(`Barcode scanned: ${barcode}`);
+    const scan = parseScan(barcode);
+    setDraft((d) => ({
+      ...d,
+      barcode: scan.code,
+      ...(scan.isGs1 && scan.batch && !scan.batchUncertain && !d.batch ? { batch: scan.batch } : {}),
+      ...(scan.isGs1 && scan.expiry && !d.expiry ? { expiry: scan.expiry } : {}),
+    }));
+    toast.success(scan.isGs1 ? `Square code read: barcode ${scan.code}${scan.batch && !scan.batchUncertain ? `, batch ${scan.batch}` : ""}${scan.expiry ? `, expiry ${format(new Date(scan.expiry), "dd MMM yyyy")}` : ""} (empty fields filled)` : `Barcode scanned: ${scan.code}`);
   };
 
   const onBarcodeSearch = (barcode: string) => {
-    const match = products.find((p) => p.barcode === barcode);
+    const scan = parseScan(barcode);
+    const match = products.find((p) => sameBarcode(p.barcode, scan));
     if (match) {
       setQ(match.name);
       toast.success(`Found: ${match.name}`);
     } else {
-      setQ(barcode);
-      toast.info(`Barcode ${barcode} — no exact match, showing search results`);
+      setQ(scan.code);
+      toast.info(`Barcode ${scan.code} — no exact match, showing search results`);
     }
+  };
+
+  // STEP 37d-2c: "Scan to receive". One scan of a pack opens the right form:
+  //   * the square code with a batch already in the list -> Receive stock for that batch
+  //   * the square code with a new batch -> Add new batch, with the batch and expiry filled
+  //   * a drug not in the list yet -> Add product, with the barcode (and batch, expiry) filled
+  //   * a stripe barcode (no batch or expiry in it) -> Receive stock if the drug has one
+  //     batch; otherwise the list shows its batches to choose from
+  // Stock goes into the branch chosen at the top, as everywhere in Inventory.
+  const handleScanReceive = (raw: string) => {
+    setScanReceiveOpen(false);
+    setScanText("");
+    const scan = parseScan(raw);
+    if (!scan.code) return;
+    const fmt = (d: string) => format(new Date(d), "dd MMM yyyy");
+    const batchKnown = !!scan.batch && !scan.batchUncertain;
+    const matches = products
+      .filter((p) => sameBarcode(p.barcode, scan) && p.active !== false)
+      .sort((a, b) => (b.expiry || "").localeCompare(a.expiry || ""));
+    if (matches.length === 0) {
+      openNew();
+      setDraft((d) => ({ ...d, barcode: scan.code, ...(batchKnown ? { batch: scan.batch! } : {}), ...(scan.expiry ? { expiry: scan.expiry } : {}) }));
+      toast.info(`Not in Inventory yet — add it. Filled from the pack: barcode${batchKnown ? `, batch ${scan.batch}` : ""}${scan.expiry ? `, expiry ${fmt(scan.expiry)}` : ""}.`, { duration: 8000 });
+      return;
+    }
+    if (scan.batch) {
+      const same = matches.find((p) => sameBatch(p.batch, scan));
+      if (same) {
+        setReceiveFor(same);
+        setReceiveQty(same.reorderQuantity || 0);
+        if (scan.expiry && same.expiry && scan.expiry !== same.expiry) {
+          toast.warning(`The pack says expiry ${fmt(scan.expiry)}, but batch ${same.batch} is saved with ${fmt(same.expiry)}. Check the pack, and correct the entry if it is wrong.`, { duration: 12000 });
+        }
+        return;
+      }
+      openNewBatch(matches[0]);
+      setDraft((d) => ({ ...d, ...(batchKnown ? { batch: scan.batch! } : {}), ...(scan.expiry ? { expiry: scan.expiry } : {}) }));
+      toast.info(batchKnown
+        ? `New batch of ${matches[0].name}: batch ${scan.batch}${scan.expiry ? `, expiry ${fmt(scan.expiry)}` : ""} filled from the pack. Enter the quantity.`
+        : `New batch of ${matches[0].name}: type the batch number from the pack (your scanner joined it to the next field).`, { duration: 8000 });
+      return;
+    }
+    if (matches.length === 1) {
+      setReceiveFor(matches[0]);
+      setReceiveQty(matches[0].reorderQuantity || 0);
+      toast.info("This barcode has no batch or expiry in it: check them on the pack. If they are different, use “New batch or a different expiry?”.", { duration: 8000 });
+      return;
+    }
+    setQ(matches[0].name);
+    toast.info(`${matches.length} batches of ${matches[0].name}: press Receive stock on the batch in your hand, or add a new batch.`, { duration: 8000 });
   };
 
   const onExpiryScanConfirmed = (result: {
@@ -746,6 +810,12 @@ export default function Inventory() {
           )}
           {canEdit && <Button variant="outline" size="sm" onClick={downloadTemplate} title="An empty CSV file with the headings Import CSV reads (STEP 37d-2b)"><Download className="mr-2 h-4 w-4" />CSV template</Button>}
           <Button variant="outline" size="sm" onClick={exportCSV}><Download className="mr-2 h-4 w-4" />Export CSV</Button>
+          {canEdit && ( /* STEP 37d-2c */
+            <Button variant="outline" size="sm" disabled={stockLocked} title={stockLocked ? "Choose a branch at the top first" : "Scan a pack with a barcode scanner or the phone camera"}
+              onClick={() => { setScanText(""); setScanReceiveOpen(true); }}>
+              <ScanLine className="mr-2 h-4 w-4" />Scan to receive
+            </Button>
+          )}
           {canEdit && <Button size="sm" onClick={openNew}><Plus className="mr-2 h-4 w-4" />Add Product</Button>}
         </div>
       </div>
@@ -1588,6 +1658,38 @@ export default function Inventory() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* STEP 37d-2c: Scan to receive — a scanner types into the box and presses Enter */}
+      <Dialog open={scanReceiveOpen} onOpenChange={(o) => { setScanReceiveOpen(o); if (!o) setScanText(""); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Scan to receive</DialogTitle></DialogHeader>
+          <div className="space-y-3">
+            {branch.multi && stockBranch && (
+              <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Building2 className="h-3.5 w-3.5" />Into <span className="font-medium text-foreground">{stockBranch.name}</span></p>
+            )}
+            <div>
+              <Label>Scan the pack with your barcode scanner</Label>
+              <Input autoFocus value={scanText} placeholder="The code appears here…" autoComplete="off"
+                onChange={(e) => setScanText(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter" && scanText.trim()) { e.preventDefault(); handleScanReceive(scanText); } }} />
+              <p className="mt-1 text-[11px] text-muted-foreground">The square code (GS1 DataMatrix) fills the batch and expiry too. A stripe barcode finds the drug only.</p>
+            </div>
+            <Button variant="outline" className="w-full" onClick={() => { setScanReceiveOpen(false); setScanReceiveCamera(true); }}>
+              <ScanLine className="mr-2 h-4 w-4" />Use the phone camera
+            </Button>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setScanReceiveOpen(false)}>Cancel</Button>
+            <Button disabled={!scanText.trim()} onClick={() => handleScanReceive(scanText)}>Find</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <BarcodeScanner
+        open={scanReceiveCamera}
+        onOpenChange={setScanReceiveCamera}
+        onScanned={handleScanReceive}
+        title="Scan to receive"
+      />
 
       <BarcodeScanner
         open={barcodeScanOpen}
