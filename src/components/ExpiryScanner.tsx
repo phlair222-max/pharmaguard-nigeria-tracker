@@ -3,7 +3,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/integrations/supabase/client";
-import { Camera, RotateCcw, CheckCircle, AlertTriangle, Loader2, ScanLine } from "lucide-react";
+import { Camera, RotateCcw, CheckCircle, AlertTriangle, Loader2, ScanLine, ImageIcon } from "lucide-react"; // STEP 37d-2d: + ImageIcon
 
 interface ScanResult {
   expiryDate: string | null;
@@ -64,8 +64,12 @@ async function shrinkPhoto(file: File): Promise<{ base64: string; mime: string }
   });
 }
 
+// STEP 37d-2d: besides taking a photo, a photo already on the phone or computer
+// can be chosen (on phones, "take a photo" opens only the camera, which is no
+// help when the camera is poor or broken; on a computer it opens the file picker).
 export function ExpiryScanner({ open, onOpenChange, onConfirm }: ExpiryScannerProps) {
   const fileRef = useRef<HTMLInputElement>(null);
+  const galleryRef = useRef<HTMLInputElement>(null); // STEP 37d-2d
   const [preview, setPreview] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -186,6 +190,14 @@ export function ExpiryScanner({ open, onOpenChange, onConfirm }: ExpiryScannerPr
           className="hidden"
           onChange={onFileChange}
         />
+        {/* STEP 37d-2d: the same, without "capture": the gallery / file picker */}
+        <input
+          ref={galleryRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={onFileChange}
+        />
 
         <div className="space-y-4">
           {/* Image preview */}
@@ -210,6 +222,15 @@ export function ExpiryScanner({ open, onOpenChange, onConfirm }: ExpiryScannerPr
                 <p className="text-xs text-muted-foreground mt-0.5">The expiry date will be read automatically</p>
               </div>
             </button>
+          )}
+          {/* STEP 37d-2d */}
+          {!preview && (
+            <div className="space-y-1.5">
+              <Button variant="outline" className="w-full" onClick={() => galleryRef.current?.click()}>
+                <ImageIcon className="h-4 w-4 mr-2" /> Choose a photo already taken
+              </Button>
+              <p className="text-[11px] text-muted-foreground text-center">Tip: the expiry text fills most of the photo, good light, no glare.</p>
+            </div>
           )}
 
           {/* Error */}
