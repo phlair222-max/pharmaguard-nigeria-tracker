@@ -6,15 +6,19 @@ import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { useStore, store, usePlan } from "@/lib/store";
+import { useStore, store, usePlan, useBranchSales, useBranchScope } from "@/lib/store"; // STEP 37d-3b: + branch
 import { canSeeMargins } from "@/lib/permissions";
 import { NGN } from "@/lib/format";
 import { format, startOfDay } from "date-fns";
-import { Search, Download, Eye, History, Loader2 } from "lucide-react";
+import { Search, Download, Eye, History, Loader2, Building2 } from "lucide-react"; // STEP 37d-3b: + Building2
 import { toast } from "sonner";
 
 export default function SalesHistory() {
-  const sales = useStore((s) => s.sales);
+  // STEP 37d-3b: the sales of the branch chosen at the top of the screen
+  // ("All branches": every branch, with a Branch column)
+  const sales = useBranchSales();
+  const scope = useBranchScope();
+  const withBranch = scope.multi || scope.showBranch; // the pharmacy has (or had) several branches
   const extendedLoaded = useStore((s) => s.extendedSalesLoaded);
   const [q, setQ] = useState("");
   const [from, setFrom] = useState("");
@@ -52,17 +56,20 @@ export default function SalesHistory() {
       return s.id.toLowerCase().includes(t)
         || (s.customer || "").toLowerCase().includes(t)
         || s.cashier.toLowerCase().includes(t)
-        || s.items.some((it) => it.name.toLowerCase().includes(t));
+        || s.items.some((it) => it.name.toLowerCase().includes(t))
+        || (scope.showBranch && scope.branchName(s.branchId).toLowerCase().includes(t)); // STEP 37d-3b
     });
-  }, [sales, q, from, to, pay]);
+  }, [sales, q, from, to, pay, scope]);
 
   const totals = list.reduce((a, s) => ({ rev: a.rev + s.total, profit: a.profit + (s.profit ?? 0) }), { rev: 0, profit: 0 });
 
   const exportCSV = () => {
-    const headers = ["receipt","date","customer","cashier","payment","items","total", ...(showMargins ? ["profit"] : [])];
+    // STEP 37d-3b: + branch (pharmacies with several branches)
+    const headers = ["receipt","date", ...(withBranch ? ["branch"] : []),"customer","cashier","payment","items","total", ...(showMargins ? ["profit"] : [])];
     const rows = list.map((s) => [
       s.id.slice(0, 8).toUpperCase(),
       format(new Date(s.createdAt), "yyyy-MM-dd HH:mm"),
+      ...(withBranch ? [scope.branchName(s.branchId)] : []),
       s.customer || "Walk-in",
       s.cashier, s.payment,
       s.items.map((it) => `${it.name} x${it.qty}`).join(" | "),
@@ -72,7 +79,8 @@ export default function SalesHistory() {
     const csv = [headers.join(","), ...rows].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob); a.download = `sales-${format(new Date(), "yyyy-MM-dd")}.csv`; a.click();
+    const slug = scope.label ? "-" + scope.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") : ""; // STEP 37d-3b
+    a.href = URL.createObjectURL(blob); a.download = `sales${slug}-${format(new Date(), "yyyy-MM-dd")}.csv`; a.click();
   };
 
   return (
@@ -81,13 +89,19 @@ export default function SalesHistory() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight md:text-3xl">Sales History</h1>
           <p className="text-sm text-muted-foreground">Browse, search and export every sale</p>
+          {/* STEP 37d-3b: whose sales these are */}
+          {scope.label && (
+            <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Building2 className="h-3.5 w-3.5 shrink-0" /> <span>{scope.current ? <>Branch: <span className="font-medium text-foreground">{scope.label}</span></> : "All branches"}</span>
+            </p>
+          )}
         </div>
         <Button variant="outline" size="sm" onClick={exportCSV}><Download className="mr-2 h-4 w-4" />Export CSV</Button>
       </div>
 
       {/* Extended history banner — Pro only, hidden once loaded */}
       {isPro && !extendedLoaded && (
-        <div className="flex items-center justify-between rounded-lg border border-dashed border-muted-foreground/40 bg-muted/30 px-4 py-3 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-muted-foreground/40 bg-muted/30 px-4 py-3 text-sm" /* STEP 37d-3b: wraps on phones */>
           <div className="flex items-center gap-2 text-muted-foreground">
             <History className="h-4 w-4 shrink-0" />
             <span>You are viewing the last 90 days. Your Pro plan includes full history.</span>
@@ -119,11 +133,12 @@ export default function SalesHistory() {
             </div>
             <div className="flex items-center gap-1.5 text-sm text-muted-foreground whitespace-nowrap">
               <span>From</span>
-              <Input type="date" className="w-[140px]" value={from} onChange={(e) => setFrom(e.target.value)} />
+              {/* STEP 37d-3b (mobile check): on phones the text is larger and the calendar button was cut off */}
+              <Input type="date" className="w-[170px] md:w-[140px]" value={from} onChange={(e) => setFrom(e.target.value)} />
             </div>
             <div className="flex items-center gap-1.5 text-sm text-muted-foreground whitespace-nowrap">
               <span>To</span>
-              <Input type="date" className="w-[140px]" value={to} onChange={(e) => setTo(e.target.value)} />
+              <Input type="date" className="w-[170px] md:w-[140px]" value={to} onChange={(e) => setTo(e.target.value)} />
             </div>
             <Select value={pay} onValueChange={setPay}>
               <SelectTrigger className="w-[150px]"><SelectValue placeholder="Payment" /></SelectTrigger>
@@ -151,6 +166,7 @@ export default function SalesHistory() {
                 <TableRow>
                   <TableHead>Date</TableHead>
                   <TableHead>Receipt</TableHead>
+                  {scope.showBranch && <TableHead>Branch</TableHead> /* STEP 37d-3b */}
                   <TableHead>Customer</TableHead>
                   <TableHead>Cashier</TableHead>
                   <TableHead>Items</TableHead>
@@ -162,12 +178,13 @@ export default function SalesHistory() {
               </TableHeader>
               <TableBody>
                 {list.length === 0 && (
-                  <TableRow><TableCell colSpan={showMargins ? 9 : 8} className="py-8 text-center text-sm text-muted-foreground">No sales</TableCell></TableRow>
+                  <TableRow><TableCell colSpan={(showMargins ? 9 : 8) + (scope.showBranch ? 1 : 0)} className="py-8 text-center text-sm text-muted-foreground">No sales</TableCell></TableRow>
                 )}
                 {list.map((s) => (
                   <TableRow key={s.id}>
                     <TableCell className="text-xs">{format(new Date(s.createdAt), "dd MMM yyyy HH:mm")}</TableCell>
                     <TableCell className="text-xs font-mono">{s.id.slice(0, 8).toUpperCase()}</TableCell>
+                    {scope.showBranch && <TableCell className="whitespace-nowrap text-xs">{scope.branchName(s.branchId)}</TableCell> /* STEP 37d-3b */}
                     <TableCell className="text-xs">{s.customer || "Walk-in"}</TableCell>
                     <TableCell className="text-xs">{s.cashier}</TableCell>
                     <TableCell>{s.items.length}</TableCell>
@@ -194,6 +211,7 @@ export default function SalesHistory() {
             <div className="space-y-3">
               <div className="text-xs text-muted-foreground">
                 {format(new Date(view.createdAt), "dd MMM yyyy HH:mm")} · {view.payment} · Cashier: {view.cashier}
+                {withBranch && <> · Branch: {scope.branchName(view.branchId)}</> /* STEP 37d-3b */}
               </div>
               <Table>
                 <TableHeader>
