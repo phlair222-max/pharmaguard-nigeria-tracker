@@ -6,7 +6,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { useStore, store, usePlan, useBranchProducts, useBranchSales, useBranchDispenses, useBranchAudit, useBranchScope } from "@/lib/store"; // STEP 37d-3b: + branch
+import { useStore, store, usePlan, useBranchProducts, useBranchSales, useBranchDispenses, useBranchAudit, useBranchScope, productSellValue } from "@/lib/store"; // STEP 37d-3b: + branch; STEP 37d-5b: + productSellValue
 import { canSeeMargins } from "@/lib/permissions";
 import { NGN, expiryStatus, daysUntil } from "@/lib/format";
 import { format, startOfDay } from "date-fns";
@@ -90,7 +90,7 @@ export default function Reports() {
 
   const canViewCost = products.some((p) => p.costPrice != null);
   const stockCostValue = activeProducts.reduce((a, p) => a + p.quantity * (p.costPrice ?? 0), 0); // STEP 31i
-  const stockSellValue = activeProducts.reduce((a, p) => a + p.quantity * p.sellingPrice, 0);    // STEP 31i
+  const stockSellValue = activeProducts.reduce((a, p) => a + productSellValue(p), 0);    // STEP 31i; STEP 37d-5b: at each branch's price
 
   const profitMap = new Map<string, { name: string; units: number; revenue: number; profit: number }>();
   for (const s of inRange) {
