@@ -39,6 +39,13 @@ export type Product = {
   // source if imported). Both optional. Database columns added in Step 16a.
   manufacturer?: string;
   countryOfSource?: string;
+  // STEP 37d-5b: only on the copies the screens show (branchView), never saved.
+  //   carried         false = not in the chosen branch's product list (Inventory's "All products")
+  //   sharedPrice     the product's own price, when the branch has a price of its own (then in sellingPrice)
+  //   stockSellValue  "All branches" with branch prices: each branch's stock at that branch's price
+  carried?: boolean;
+  sharedPrice?: number;
+  stockSellValue?: number;
 };
 
 // STEP 14b-2: `id` is the sale line's database id (used to attach its cost);
@@ -199,6 +206,8 @@ export type BranchStock = {
   shelfShelf?: string;
   shelfBin?: string;
   lastRestocked?: string;
+  // STEP 37d-5b: this branch's own selling price, set by the Owner (empty = the product's price)
+  sellingPrice?: number | null;
 };
 // STEP 37d-2: the Owner's view of all branches together (totals). Selling and
 // changing stock always need one branch.
@@ -431,6 +440,7 @@ function rowToBranchStock(r: any): BranchStock {
     shelfShelf: r.shelf_shelf || undefined,
     shelfBin: r.shelf_bin || undefined,
     lastRestocked: r.last_restocked || undefined,
+    sellingPrice: r.selling_price != null && Number.isFinite(Number(r.selling_price)) ? Number(r.selling_price) : null, // STEP 37d-5b
   };
 }
 const BRANCH_PAGE = 1000; // the most rows the server returns per request
@@ -453,7 +463,7 @@ async function fetchBranchData(orgId: string): Promise<{ branches: Branch[]; myI
     for (let page = 0; page < BRANCH_MAX_PAGES; page++) {
       const from = page * BRANCH_PAGE;
       const { data, error } = await (supabase.from as any)("branch_stock")
-        .select("branch_id, product_id, quantity, reorder_level, reorder_quantity, shelf_aisle, shelf_shelf, shelf_bin, last_restocked")
+        .select("branch_id, product_id, quantity, reorder_level, reorder_quantity, shelf_aisle, shelf_shelf, shelf_bin, last_restocked, selling_price") // STEP 37d-5b: + selling_price
         .eq("organization_id", orgId).order("branch_id").order("product_id").range(from, from + BRANCH_PAGE - 1);
       if (error) { console.error("[branches] could not load stock:", error.message); return null; }
       for (const r of data || []) (stock[r.branch_id] ||= {})[r.product_id] = rowToBranchStock(r);
@@ -467,6 +477,12 @@ async function fetchBranchData(orgId: string): Promise<{ branches: Branch[]; myI
     console.error("[branches] could not load:", e?.message);
     return null;
   }
+}
+// STEP 37d-5b: each branch shows only its own product list when the pharmacy
+// has more than one open branch (as the branch picker); with one open branch
+// everything is shown, as before
+function severalOpen(branches: Branch[]): boolean {
+  return branches.filter((b) => b.status === "open").length > 1;
 }
 // The open branches this person may use (the Owner: all open branches).
 function usableBranches(branches: Branch[], myIds: string[]): Branch[] {
@@ -493,22 +509,67 @@ function applyBranchData(d: { branches: Branch[]; myIds: string[]; stock: Record
 // The products as one branch sees them: that branch's stock, reorder level
 // and quantity, shelf location and last-restocked date. All branches (or not
 // loaded yet): the products as they are, with the stock of all branches added up.
-export function branchView(products: Product[], stock: Record<string, Record<string, BranchStock>>, selected: string): Product[] {
-  if (!selected || selected === ALL_BRANCHES) return products;
+// STEP 37d-5b:
+//   listOnly  (a pharmacy with more than one open branch) only the products the
+//             branch carries, i.e. has a stock line for. A new branch starts
+//             with none; receiving stock or adding a product puts it in the list.
+//   withAll   also the shared list's other products, marked carried: false and
+//             shown with no stock (Inventory's "All products").
+// The price is the branch's own price when the Owner set one (sharedPrice then
+// keeps the product's own price). With "All branches" and branch prices,
+// stockSellValue adds up each branch's stock at that branch's price.
+export function branchView(products: Product[], stock: Record<string, Record<string, BranchStock>>, selected: string,
+                           opts: { listOnly?: boolean; withAll?: boolean } = {}): Product[] {
+  if (!selected) return products;
+  if (selected === ALL_BRANCHES) return allBranchesView(products, stock);
   const rows = stock[selected];
   if (!rows) return products;
-  return products.map((p) => {
+  const out: Product[] = [];
+  for (const p of products) {
     const r = rows[p.id];
-    if (!r) return { ...p, quantity: 0, shelfAisle: undefined, shelfShelf: undefined, shelfBin: undefined, lastRestocked: undefined };
-    return {
+    if (!r) {
+      if (opts.listOnly && !opts.withAll) continue;
+      out.push({ ...p, quantity: 0, shelfAisle: undefined, shelfShelf: undefined, shelfBin: undefined, lastRestocked: undefined,
+                 ...(opts.listOnly ? { carried: false } : {}) });
+      continue;
+    }
+    const own = r.sellingPrice != null && Number.isFinite(r.sellingPrice);
+    out.push({
       ...p,
       quantity: r.quantity,
       reorderLevel: r.reorderLevel ?? p.reorderLevel,
       reorderQuantity: r.reorderQuantity ?? p.reorderQuantity,
       shelfAisle: r.shelfAisle, shelfShelf: r.shelfShelf, shelfBin: r.shelfBin,
       lastRestocked: r.lastRestocked,
-    };
-  });
+      ...(own ? { sellingPrice: r.sellingPrice as number, sharedPrice: p.sellingPrice } : {}),
+    });
+  }
+  return out;
+}
+// STEP 37d-5b: "All branches". Without branch prices the totals at the shared
+// price are exact, so the products are returned as they are.
+function allBranchesView(products: Product[], stock: Record<string, Record<string, BranchStock>>): Product[] {
+  const lists = Object.values(stock);
+  if (!lists.some((rows) => Object.values(rows).some((r) => r.sellingPrice != null))) return products;
+  const price = new Map(products.map((p) => [p.id, p.sellingPrice]));
+  const value = new Map<string, number>();
+  for (const rows of lists) {
+    for (const [id, r] of Object.entries(rows)) {
+      if (!price.has(id)) continue;
+      value.set(id, (value.get(id) || 0) + r.quantity * (r.sellingPrice ?? price.get(id)!));
+    }
+  }
+  return products.map((p) => (value.has(p.id) ? { ...p, stockSellValue: value.get(p.id)! } : p));
+}
+// STEP 37d-5b: what the stock of a product shown is worth at its selling price
+export function productSellValue(p: Product): number {
+  return p.stockSellValue ?? p.quantity * p.sellingPrice;
+}
+// Removes rows of one branch's stock (the branch no longer carries those products)
+function removeBranchRows(branchId: string, ids: string[]) {
+  const rows = { ...(db.branchStock[branchId] || {}) };
+  for (const id of ids) delete rows[id];
+  db.branchStock = { ...db.branchStock, [branchId]: rows };
 }
 // Changes rows of one branch's stock without changing the old objects, so the
 // screens (which compare objects) see the change.
@@ -650,10 +711,11 @@ export const store = {
   reset() { localStorage.removeItem(KEY); db = load(); persist(); },
 
   // STEP 37d-2: a new product's starting stock, reorder level and shelf go to
-  // one branch (branchId; the Main branch when none is given). For the Main
-  // branch the product is saved with them, as before (the database puts them in
-  // the Main branch); for another branch the product is saved with no stock and
-  // its stock is then set in that branch.
+  // one branch (branchId; the Main branch when none is given).
+  // STEP 37d-5b: in one save: the product is saved with them and with the
+  // branch it was added in (added_in_branch), and the database starts it in
+  // that branch's list only (before: it was saved with no stock, went into the
+  // Main branch's list, and its stock was then set in the branch).
   addProduct(p: Omit<Product, "id">, branchId?: string | null) {
     const np = { ...p, id: crypto.randomUUID() };
     const main = db.branches.find((b) => b.isMain);
@@ -666,24 +728,10 @@ export const store = {
         shelfAisle: np.shelfAisle || undefined, shelfShelf: np.shelfShelf || undefined, shelfBin: np.shelfBin || undefined,
         lastRestocked: np.lastRestocked || undefined,
       } });
-      if (inOtherBranch && main) setBranchRows(main.id, { [np.id]: { quantity: 0, reorderLevel: np.reorderLevel ?? null, reorderQuantity: np.reorderQuantity ?? null } });
     }
     this.audit("Added product", np.name);
     persist();
-    if (!inOtherBranch) {
-      void supabasePush.insertProduct(np);
-    } else {
-      void (async () => {
-        const saved = await supabasePush.insertProduct({ ...np, quantity: 0, shelfAisle: "", shelfShelf: "", shelfBin: "", lastRestocked: undefined });
-        if (!saved) return;
-        const r = await this.changeStock(target!, [{
-          productId: np.id, quantity: np.quantity, reorderLevel: np.reorderLevel, reorderQuantity: np.reorderQuantity,
-          shelfAisle: np.shelfAisle || null, shelfShelf: np.shelfShelf || null, shelfBin: np.shelfBin || null,
-          lastRestocked: np.lastRestocked || null,
-        }], "New product", { quiet: true });
-        if (!r.ok) toast.error(`${np.name} was added, but its stock could not be set: ${r.error}`, { duration: 10000 });
-      })();
-    }
+    void supabasePush.insertProduct(np, inOtherBranch ? target : null);
     return np;
   },
   // STEP 37d-2: only the product's own details (name, prices, batch, expiry,
@@ -813,8 +861,69 @@ export const store = {
     if (org) await this._syncFromServer(org);
   },
   // STEP 37d-2: one product as the chosen branch sees it (see branchView)
+  // STEP 37d-5b: also a product the branch does not carry (carried: false)
   branchProduct(id: string): Product | undefined {
-    return branchView(db.products, db.branchStock, db.branchesLoaded ? db.selectedBranch : "").find((p) => p.id === id);
+    return branchView(db.products, db.branchStock, db.branchesLoaded ? db.selectedBranch : "",
+      { listOnly: severalOpen(db.branches), withAll: true }).find((p) => p.id === id);
+  },
+  // STEP 37d-5b: a branch's product list. Adds products from the shared list
+  // (with no stock), or takes them off it; the database only takes off a
+  // product the branch has none of, and refuses the whole change otherwise.
+  // The Owner, or a Pharmacist in a branch they work in. Audit Trail.
+  async setBranchProducts(branchId: string, add: string[], remove: string[]): Promise<{ ok: true; added: number; removed: number } | { ok: false; error: string }> {
+    if (!db.branchesLoaded) return { ok: false, error: BRANCHES_NOT_LOADED };
+    if (!db.branches.some((b) => b.id === branchId)) return { ok: false, error: "Choose a branch at the top of the screen first." };
+    const a = [...new Set(add)], r = [...new Set(remove)];
+    if (a.length + r.length === 0) return { ok: true, added: 0, removed: 0 };
+    if (a.length + r.length > 2000) return { ok: false, error: "At most 2000 products at a time. Narrow the list with the search or the filters first." };
+    try {
+      const { data, error } = await withTimeout(
+        (supabase.rpc as any)("set_branch_products", { p_branch_id: branchId, p_add: a, p_remove: r }),
+        SALE_WRITE_TIMEOUT_MS,
+      ) as { data: any; error: any };
+      if (error) return { ok: false, error: error.message || "The list was not changed" };
+      const rows: Record<string, BranchStock> = {};
+      for (const id of a) {
+        if (db.branchStock[branchId]?.[id]) continue;
+        rows[id] = { quantity: 0, reorderLevel: null, reorderQuantity: null }; // as the database adds it (the product's own levels apply)
+      }
+      setBranchRows(branchId, rows);
+      removeBranchRows(branchId, r.filter((id) => (db.branchStock[branchId]?.[id]?.quantity ?? 0) === 0));
+      persist();
+      return { ok: true, added: Number(data?.added) || 0, removed: Number(data?.removed) || 0 };
+    } catch (e: any) {
+      return { ok: false, error: isNetworkErrorMessage(e?.message)
+        ? "No answer from the server (slow or no connection), so it is not known whether the list was changed. Wait a moment and check it before trying again."
+        : (e?.message || "The list was not changed") };
+    }
+  },
+  // STEP 37d-5b: a product's selling price in one branch (not the Main branch,
+  // which always uses the product's own price). null, or the product's own
+  // price, = back to the product's price. Owner only; the database checks it
+  // and records it in the Audit Trail. Setting a price adds the product to the
+  // branch's list.
+  async setBranchPrice(branchId: string, productId: string, price: number | null): Promise<StockResult> {
+    if (!db.branchesLoaded) return { ok: false, error: BRANCHES_NOT_LOADED };
+    const branch = db.branches.find((b) => b.id === branchId);
+    if (!branch) return { ok: false, error: "Choose a branch at the top of the screen first." };
+    if (branch.isMain) return { ok: false, error: "The Main branch always uses the product's own price: change the selling price itself." };
+    if (price != null && (!Number.isFinite(price) || price < 0 || price > 100_000_000)) return { ok: false, error: "The price must be between 0 and 100,000,000" };
+    try {
+      const { data, error } = await withTimeout(
+        (supabase.rpc as any)("set_branch_price", { p_branch_id: branchId, p_product_id: productId, p_price: price }),
+        SALE_WRITE_TIMEOUT_MS,
+      ) as { data: any; error: any };
+      if (error) return { ok: false, error: error.message || "The price was not saved" };
+      const saved = data?.selling_price != null ? Number(data.selling_price) : null;
+      const cur = db.branchStock[branchId]?.[productId];
+      setBranchRows(branchId, { [productId]: cur ? { ...cur, sellingPrice: saved } : { quantity: 0, reorderLevel: null, reorderQuantity: null, sellingPrice: saved } });
+      persist();
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: isNetworkErrorMessage(e?.message)
+        ? "No answer from the server (slow or no connection), so it is not known whether the price was saved. Wait a moment and check it before trying again."
+        : (e?.message || "The price was not saved") };
+    }
   },
   // STEP 37d-2: the branch the screens show (the picker at the top). Only a
   // branch this person may use, or all branches for an Owner with several.
@@ -1375,6 +1484,7 @@ export const store = {
 
   // STEP 37d-2: new products from a CSV file; their stock goes to one branch
   // (as for addProduct). Waits for the answer so Inventory can say what happened.
+  // STEP 37d-5b: in one save, into that branch's list only (see addProduct)
   async importProducts(rows: Omit<Product, "id">[], branchId?: string | null): Promise<StockResult> {
     const newRows = rows.map((r) => ({ ...r, id: crypto.randomUUID() }));
     const main = db.branches.find((b) => b.isMain);
@@ -1386,29 +1496,11 @@ export const store = {
       for (const r of newRows) t[r.id] = { quantity: r.quantity, reorderLevel: r.reorderLevel ?? null, reorderQuantity: r.reorderQuantity ?? null,
         shelfAisle: r.shelfAisle || undefined, shelfShelf: r.shelfShelf || undefined, shelfBin: r.shelfBin || undefined, lastRestocked: r.lastRestocked || undefined };
       setBranchRows(target, t);
-      if (inOtherBranch && main) {
-        const m: Record<string, BranchStock> = {};
-        for (const r of newRows) m[r.id] = { quantity: 0, reorderLevel: r.reorderLevel ?? null, reorderQuantity: r.reorderQuantity ?? null };
-        setBranchRows(main.id, m);
-      }
     }
     this.audit("CSV import", `${rows.length} products`);
     persist();
-    if (!inOtherBranch) {
-      const ok = await supabasePush.insertProducts(newRows);
-      return ok ? { ok: true } : { ok: false, error: "The new products could not be saved" };
-    }
-    const ok = await supabasePush.insertProducts(newRows.map((r) => ({ ...r, quantity: 0, shelfAisle: "", shelfShelf: "", shelfBin: "", lastRestocked: undefined })));
-    if (!ok) return { ok: false, error: "The new products could not be saved" };
-    const changes: StockChange[] = newRows.map((r) => ({
-      productId: r.id, quantity: r.quantity, reorderLevel: r.reorderLevel, reorderQuantity: r.reorderQuantity,
-      shelfAisle: r.shelfAisle || null, shelfShelf: r.shelfShelf || null, shelfBin: r.shelfBin || null, lastRestocked: r.lastRestocked || null,
-    }));
-    for (let i = 0; i < changes.length; i += 2000) {
-      const res = await this.changeStock(target!, changes.slice(i, i + 2000), "CSV import");
-      if (!res.ok) return { ok: false, error: `The new products were added, but their stock could not be set: ${res.error}` };
-    }
-    return { ok: true };
+    const ok = await supabasePush.insertProducts(newRows, inOtherBranch ? target : null);
+    return ok ? { ok: true } : { ok: false, error: "The new products could not be saved" };
   },
 
   setAuthUser(u: { id: string; email: string } | null) {
@@ -1878,6 +1970,11 @@ function productToRow(p: Product, userId: string, orgId: string) {
     manufacturer: p.manufacturer?.trim() || null, country_of_source: p.countryOfSource?.trim() || null,
   };
 }
+// STEP 37d-5b: the branch a new product was added in (only sent for a branch
+// other than the Main branch; empty = the Main branch, as before)
+function withBranch<T extends object>(row: T, addedInBranch?: string | null): T & { added_in_branch?: string } {
+  return addedInBranch ? { ...row, added_in_branch: addedInBranch } : row;
+}
 function rowToProduct(r: any): Product {
   return {
     id: r.id, name: r.name, generic: r.generic || "", nafdac: r.nafdac || "", batch: r.batch || "",
@@ -2056,18 +2153,21 @@ const supabasePush = {
       return null;
     }
   },
-  // STEP 37d-2: true = saved (addProduct / importProducts then set the stock in a branch)
-  async insertProduct(p: Product): Promise<boolean> {
+  // STEP 37d-2: true = saved
+  // STEP 37d-5b: addedInBranch = the branch (not the Main branch) the product
+  // was added in: the database starts it in that branch's list, with its stock.
+  // The database's reason is shown when it refuses (e.g. not your branch).
+  async insertProduct(p: Product, addedInBranch?: string | null): Promise<boolean> {
     const ctx = await this._context(); if (!ctx) return false;
-    const { error } = await supabase.from("products").insert(productToRow(p, ctx.uid, ctx.orgId));
-    if (error) { console.error(error); toast.error("Could not sync product to cloud"); return false; }
+    const { error } = await supabase.from("products").insert(withBranch(productToRow(p, ctx.uid, ctx.orgId), addedInBranch) as any);
+    if (error) { console.error(error); toast.error(`Could not sync product to cloud${error.message ? `: ${error.message}` : ""}`); return false; }
     return true;
   },
-  async insertProducts(rows: Product[]): Promise<boolean> {
+  async insertProducts(rows: Product[], addedInBranch?: string | null): Promise<boolean> {
     const ctx = await this._context(); if (!ctx) return false;
     if (!rows.length) return true;
-    const { error } = await supabase.from("products").insert(rows.map((r) => productToRow(r, ctx.uid, ctx.orgId)));
-    if (error) { console.error(error); toast.error("Could not sync imported products"); return false; }
+    const { error } = await supabase.from("products").insert(rows.map((r) => withBranch(productToRow(r, ctx.uid, ctx.orgId), addedInBranch)) as any);
+    if (error) { console.error(error); toast.error(`Could not sync imported products${error.message ? `: ${error.message}` : ""}`); return false; }
     return true;
   },
   async updateProduct(id: string, patch: Partial<Product>) {
@@ -2381,12 +2481,17 @@ export function useBranch() {
   }, [branches, myIds, selected, loaded, role]);
 }
 // STEP 37d-2: the products with the chosen branch's stock (see branchView)
-export function useBranchProducts(): Product[] {
+// STEP 37d-5b: with more than one open branch, only the products the chosen
+// branch carries; all = also the shared list's other products (carried: false)
+export function useBranchProducts(opts?: { all?: boolean }): Product[] {
   const products = useStore((s) => s.products);
   const stock = useStore((s) => s.branchStock);
   const selected = useStore((s) => s.selectedBranch);
   const loaded = useStore((s) => s.branchesLoaded);
-  return useMemo(() => branchView(products, stock, loaded ? selected : ""), [products, stock, selected, loaded]);
+  const several = useStore((s) => severalOpen(s.branches));
+  const all = !!opts?.all;
+  return useMemo(() => branchView(products, stock, loaded ? selected : "", { listOnly: several, withAll: all }),
+    [products, stock, selected, loaded, several, all]);
 }
 
 // STEP 37d-3b: the records of the branch chosen at the top of the screen.
