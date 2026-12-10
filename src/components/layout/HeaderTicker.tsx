@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { Activity, ShieldAlert, HeartPulse, TrendingUp } from "lucide-react";
-import { useBranchProducts, useBranchSales } from "@/lib/store"; // STEP 37d-3b: the chosen branch
+import { useBranchProducts, useBranchSales, productSellValue } from "@/lib/store"; // STEP 37d-3b: the chosen branch; STEP 37d-5b: + productSellValue
 import { NGN, num, daysUntil } from "@/lib/format";
 
 const REGULATORY = [
@@ -54,7 +54,7 @@ function useTickerItems(): TickerItem[] {
   return useMemo(() => {
     const today = new Date().toDateString();
     const salesToday = sales.filter((s) => new Date(s.createdAt).toDateString() === today);
-    const stockValue = products.reduce((sum, p) => sum + p.quantity * p.sellingPrice, 0);
+    const stockValue = products.reduce((sum, p) => sum + productSellValue(p), 0); // STEP 37d-5b: at each branch's price
     const lowStock = products.filter((p) => p.quantity <= p.reorderLevel).length;
     // EXPIRY ALERTS (Nov 2026): same rule as the Dashboard — only stock
     // physically on hand (quantity > 0) counts; active and archived alike.
