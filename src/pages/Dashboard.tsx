@@ -2,9 +2,9 @@ import { useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip as UITooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { useStore, salesVelocityMap, movementSpeed, usePlan } from "@/lib/store";
+import { useStore, salesVelocityMap, movementSpeed, usePlan, useBranchProducts, useBranchSales, useBranchScope } from "@/lib/store"; // STEP 37d-3b: + branch
 import { NGN, num, expiryTier, expiryBadgeClass, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format";
-import { TrendingUp, Receipt, Wallet, AlertTriangle, PackageX, CalendarClock, Boxes, Banknote, Activity, Info, Flame, User, X, FileText, Loader2, Printer } from "lucide-react";
+import { TrendingUp, Receipt, Wallet, AlertTriangle, PackageX, CalendarClock, Boxes, Banknote, Activity, Info, Flame, User, X, FileText, Loader2, Printer, Building2 } from "lucide-react"; // STEP 37d-3b: + Building2
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, BarChart, Bar } from "recharts";
 import { format, startOfDay } from "date-fns";
 import { Link } from "react-router-dom";
@@ -12,11 +12,14 @@ import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { UpgradePrompt } from "@/components/UpgradePrompt";
 
+// STEP 37d-3b (mobile check): two cards per row until large screens. With the
+// side menu open, a tablet (768–1023 px) fitted four cards of about 105 px, too
+// narrow for an amount.
 const GRID_COLS_MD: Record<number, string> = {
-  1: "md:grid-cols-1",
-  2: "md:grid-cols-2",
-  3: "md:grid-cols-3",
-  4: "md:grid-cols-4",
+  1: "lg:grid-cols-1",
+  2: "lg:grid-cols-2",
+  3: "lg:grid-cols-3",
+  4: "lg:grid-cols-4",
 };
 
 // STEP 26: money labels for the sales chart's left-hand axis. The old label
@@ -316,7 +319,10 @@ function openAndPrint(html: string) {
   setTimeout(() => w.print(), 300);
 }
 
-function DisposalReportCard({ expiredCount, canGenerate }: { expiredCount: number; canGenerate: boolean }) {
+// STEP 37d-3b: until the inventory is built per branch, it lists the expired
+// stock of ALL branches together; with several branches the card says so and
+// counts the expired products of all branches (what the inventory will list).
+function DisposalReportCard({ expiredCount, canGenerate, allBranches }: { expiredCount: number; canGenerate: boolean; allBranches: boolean }) {
   const plan = usePlan();
   const [loading, setLoading] = useState(false);
   const [inv, setInv] = useState<DisposalInventory | null>(null);
@@ -362,6 +368,10 @@ function DisposalReportCard({ expiredCount, canGenerate }: { expiredCount: numbe
         )}
       </CardHeader>
       <CardContent>
+        {/* STEP 37d-3b: until the inventory is built per branch it covers every branch */}
+        {allBranches && plan.canDisposalReport && (
+          <p className="-mt-1 mb-2 text-[11px] text-muted-foreground">Lists the expired stock of all branches together.</p>
+        )}
         {!plan.canDisposalReport ? (
           <UpgradePrompt
             feature="NAFDAC Disposal Inventory"
@@ -444,8 +454,13 @@ function DisposalReportCard({ expiredCount, canGenerate }: { expiredCount: numbe
 
 // ── Main Dashboard ────────────────────────────────────────────────────────────
 export default function Dashboard() {
-  const products = useStore((s) => s.products);
-  const sales = useStore((s) => s.sales);
+  // STEP 37d-3b: the figures of the branch chosen at the top of the screen
+  // ("All branches": the whole pharmacy). Stock, expiry and low-stock lists
+  // use that branch's stock; sales, profit and fast movers its sales.
+  const products = useBranchProducts();
+  const sales = useBranchSales();
+  const scope = useBranchScope();
+  const allProducts = useStore((s) => s.products); // every branch added up (NAFDAC disposal inventory)
   const settings = useStore((s) => s.settings);
   const user = useStore((s) => s.user);
 
@@ -490,6 +505,10 @@ export default function Dashboard() {
 
   const expiredItems = onHand.filter((p) => daysUntil(p.expiry) < 0);
   const expiredCount = expiredItems.length;
+  // STEP 37d-3b: the same rule over all branches together, for the disposal inventory card
+  const expiredAllBranches = scope.multi
+    ? allProducts.filter((p) => p.quantity > 0 && Number.isFinite(daysUntil(p.expiry)) && daysUntil(p.expiry) < 0).length
+    : expiredCount;
 
   const near30 = onHand.filter((p) => { const d = daysUntil(p.expiry); return d >= 0 && d <= 30; });
   const near60 = onHand.filter((p) => { const d = daysUntil(p.expiry); return d > 30 && d <= 60; });
@@ -566,6 +585,12 @@ export default function Dashboard() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight md:text-3xl">Dashboard</h1>
             <p className="text-sm text-muted-foreground">{settings.name} — Real-time overview</p>
+            {/* STEP 37d-3b: whose figures these are */}
+            {scope.label && (
+              <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Building2 className="h-3.5 w-3.5 shrink-0" /> <span>{scope.current ? <>Branch: <span className="font-medium text-foreground">{scope.label}</span></> : "All branches together"}</span>
+              </p>
+            )}
           </div>
         </div>
 
@@ -573,17 +598,17 @@ export default function Dashboard() {
         <ExpiryBanner tiers={expiryBannerTiers} />
 
         {/* Top stats */}
-        <div className={`grid grid-cols-2 gap-3 ${GRID_COLS_MD[topStats.length] || "md:grid-cols-4"}`}>
+        <div className={`grid grid-cols-2 gap-3 ${GRID_COLS_MD[topStats.length] || "lg:grid-cols-4"}`}>
           {topStats.map((s) => <Stat key={s.key} icon={s.icon} label={s.label} value={s.value} accent={s.accent} tip={s.tip} />)}
         </div>
 
         {/* Stock stats */}
-        <div className={`grid grid-cols-2 gap-3 ${GRID_COLS_MD[stockStats.length] || "md:grid-cols-4"}`}>
+        <div className={`grid grid-cols-2 gap-3 ${GRID_COLS_MD[stockStats.length] || "lg:grid-cols-4"}`}>
           {stockStats.map((s) => <Stat key={s.key} icon={s.icon} label={s.label} value={s.value} accent={s.accent} tip={s.tip} sub={"sub" in s ? s.sub : undefined} />)}
         </div>
 
         {/* Alert cards */}
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" /* STEP 37d-3b (mobile check): md → lg, as above */>
           {/* STEP 22a: Low Stock counts active products only */}
           <AlertCard icon={PackageX}      label="Low Stock"         count={lowStock.length} tone="warning"     link="/inventory?filter=low"     hint="Active products at or below reorder level" />
           {/* STEP 23b: matching Inventory filters; the second card counts 31–60 days, so it now says so */}
@@ -651,7 +676,10 @@ export default function Dashboard() {
                     <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                     {/* STEP 26: units sold are whole numbers — no "0.5" or "1.5" gridlines */}
                     <XAxis type="number" allowDecimals={false} stroke="hsl(var(--muted-foreground))" fontSize={12} />
-                    <YAxis dataKey="name" type="category" stroke="hsl(var(--muted-foreground))" fontSize={11} width={130} />
+                    {/* STEP 37d-3b (mobile check): long drug names wrapped into each other on the
+                        axis; they are shortened there (the full name shows when a bar is touched) */}
+                    <YAxis dataKey="name" type="category" stroke="hsl(var(--muted-foreground))" fontSize={11} width={130}
+                      tickFormatter={(v: string) => (v.length > 18 ? v.slice(0, 17).trimEnd() + "…" : v)} />
                     <Tooltip contentStyle={{ background: "hsl(var(--card))", border: "1px solid hsl(var(--border))", borderRadius: 8 }} />
                     <Bar dataKey="units" fill="hsl(var(--primary))" radius={[0, 6, 6, 0]} />
                   </BarChart>
@@ -704,8 +732,9 @@ export default function Dashboard() {
 
           {/* STEP 17: the inventory lists EXPIRED stock only (built on the server). */}
           <DisposalReportCard
-            expiredCount={expiredItems.length}
+            expiredCount={expiredAllBranches /* STEP 37d-3b: the inventory covers all branches */}
             canGenerate={user?.memberRole === "Owner" || user?.memberRole === "Pharmacist"}
+            allBranches={scope.multi}
           />
         </div>
 
@@ -752,14 +781,18 @@ function Stat({ icon: Icon, label, value, accent, tip, sub }: { icon: any; label
     secondary: "bg-secondary/10 text-secondary",
   };
   return (
+    // STEP 37d-3b (mobile check): on phones, tablets and small laptops the
+    // amounts were cut off ("₦1,25…", "₦453…"): the icon now sits above the
+    // label there, so the amount has the card's full width. From 1280 px
+    // wide the card looks as before (the full amount also shows on hover).
     <Card className="shadow-card">
-      <CardContent className="flex items-center gap-3 p-4">
-        <div className={`flex h-11 w-11 items-center justify-center rounded-lg ${map[accent]}`}>
-          <Icon className="h-5 w-5" />
+      <CardContent className="flex flex-col items-start gap-2 p-3 sm:p-4 xl:flex-row xl:items-center xl:gap-3">
+        <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg xl:h-11 xl:w-11 ${map[accent]}`}>
+          <Icon className="h-4 w-4 xl:h-5 xl:w-5" />
         </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1 text-xs text-muted-foreground">
-            <span className="truncate">{label}</span>
+        <div className="min-w-0 w-full flex-1">
+          <div className="flex items-start gap-1 text-xs leading-tight text-muted-foreground xl:items-center">
+            <span className="xl:truncate">{label}</span>
             {tip && (
               <UITooltip>
                 <TooltipTrigger asChild><Info className="h-3 w-3 cursor-help opacity-60 hover:opacity-100" /></TooltipTrigger>
@@ -767,7 +800,8 @@ function Stat({ icon: Icon, label, value, accent, tip, sub }: { icon: any; label
               </UITooltip>
             )}
           </div>
-          <div className="truncate text-lg font-semibold">{value}</div>
+          {/* long amounts (₦10,000,000.00 and up) one size smaller, so they still fit */}
+          <div className={`truncate font-semibold ${value.length > 12 ? "text-sm sm:text-base" : "text-base sm:text-lg"}`} title={value}>{value}</div>
           {sub && <div className="truncate text-[11px] text-muted-foreground">{sub}</div>}
         </div>
       </CardContent>
