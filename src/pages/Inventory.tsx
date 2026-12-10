@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Plus, Pencil, Trash2, PackagePlus, Search, Upload, Download, AlertTriangle, ArrowUp, ArrowDown, ArrowUpDown, ShieldAlert, ScanLine, Camera, Pill, ShoppingBasket, GraduationCap, MapPin, Archive, ChevronLeft, ChevronRight, Lock, Building2 } from "lucide-react"; // STEP 37d-2: + Building2
-import { store, useStore, Product, salesVelocityMap, movementSpeed, useBranch, useBranchProducts, BRANCHES_NOT_LOADED, type StockChange } from "@/lib/store"; // STEP 37d-2: + branches
+import { store, useStore, Product, salesVelocityMap, movementSpeed, useBranch, useBranchProducts, useBranchSales, BRANCHES_NOT_LOADED, type StockChange } from "@/lib/store"; // STEP 37d-2: + branches; STEP 37d-3b: + useBranchSales
 import { NGN, expiryTier, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format"; // STEP 36f: expiryBadgeClass no longer used here
 import { toast } from "sonner";
 import { format } from "date-fns";
@@ -186,7 +186,8 @@ export default function Inventory() {
   const branch = useBranch();
   const stockLocked = branch.isAll;
   const stockBranch = branch.current;
-  const sales = useStore((s) => s.sales);
+  // STEP 37d-3b: Fast / Medium / Slow from the sales of the branch shown (as its stock)
+  const sales = useBranchSales();
   const suppliers = useStore((s) => s.suppliers);
   // STEP 34d: only the Owner and Pharmacists may add, change, receive, delete or
   // restore products. The database refuses everyone else (rules products_insert
@@ -779,11 +780,13 @@ export default function Inventory() {
           </p>
           {/* STEP 37d-2: which branch's stock is shown */}
           {branch.multi && (
-            <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Building2 className="h-3.5 w-3.5 shrink-0" />
-              {stockLocked
+            <p className="mt-1 flex items-start gap-1.5 text-xs text-muted-foreground">
+              <Building2 className="mt-px h-3.5 w-3.5 shrink-0" />
+              {/* STEP 37d-3b (mobile check): one piece of text, so on a phone it wraps as a
+                  sentence (the branch name used to stand apart in its own column) */}
+              <span>{stockLocked
                 ? "All branches: stock figures are the totals of every branch. Choose a branch at the top to change stock."
-                : stockBranch ? <>Stock, reorder levels and shelf locations of <span className="font-medium text-foreground">{stockBranch.name}</span></> : null}
+                : stockBranch ? <>Stock, reorder levels and shelf locations of <span className="font-medium text-foreground">{stockBranch.name}</span></> : null}</span>
             </p>
           )}
           {!canEdit && ( /* STEP 34d */
