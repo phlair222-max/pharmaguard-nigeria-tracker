@@ -191,6 +191,8 @@ export default function POS() {
       if (c.length > 0) toast.info("Cart emptied: you switched branch. Add the items again from this branch's stock.");
       return [];
     });
+    // STEP 37d-3b: a pharmacist's approval is for one branch: ask again in the new one
+    setAuthorizationId(null); setPinOpen(false); setControlledOpen(false);
   }, [branchKey]);
 
   const results = useMemo(() => {
@@ -483,7 +485,7 @@ export default function POS() {
           {/* STEP 37d-2: which branch's stock the sale comes out of */}
           {branch.multi && sellBranch && (
             <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Building2 className="h-3.5 w-3.5 shrink-0" /> Selling from <span className="font-medium text-foreground">{sellBranch.name}</span>
+              <Building2 className="h-3.5 w-3.5 shrink-0" /> <span>Selling from <span className="font-medium text-foreground">{sellBranch.name}</span></span> {/* STEP 37d-3b: one piece of text, so it wraps as a sentence on phones */}
             </p>
           )}
         </div>
@@ -609,9 +611,11 @@ export default function POS() {
                       <button key={p.id} onClick={() => add(p.id)}
                         disabled={p.quantity <= 0 || s === "expired"}
                         className={`rounded-lg border bg-card p-3 text-left transition hover:border-primary hover:shadow-card disabled:opacity-50 ${p.controlled ? "border-l-4 border-l-destructive" : ""}`}>
-                        <div className="line-clamp-1 text-sm font-medium">{p.name}</div>
+                        {/* STEP 37d-3b (mobile check): on phones names were cut to about ten letters
+                            ("Paracetamol…"), so strengths could not be told apart: two lines there */}
+                        <div className="line-clamp-2 text-sm font-medium md:line-clamp-1" title={p.name}>{p.name}</div>
                         <div className="text-[11px] text-muted-foreground line-clamp-1">{p.generic}</div>
-                        <div className="mt-1 flex items-center justify-between">
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-1" /* STEP 37d-3b: price and stock no longer touch on phones */>
                           <span className="text-sm font-semibold text-primary">{NGN(p.sellingPrice)}</span>
                           <Badge variant="outline" className={
                             s === "expired" || s === "critical" ? "border-destructive text-destructive" :
@@ -728,7 +732,8 @@ export default function POS() {
 
       <BarcodeScanner open={barcodeScanOpen} onOpenChange={setBarcodeScanOpen}
         onScanned={onBarcodeScanned} title="Scan Product Barcode" />
-      <PinAuthDialog open={pinOpen} onOpenChange={setPinOpen} onAuthorized={onPinAuthorized} />
+      <PinAuthDialog open={pinOpen} onOpenChange={setPinOpen} onAuthorized={onPinAuthorized}
+        branchId={sellBranch?.id ?? null} branchName={branch.multi ? sellBranch?.name ?? "" : ""} /* STEP 37d-3b */ />
       <ControlledDispenseDialog open={controlledOpen} onOpenChange={setControlledOpen}
         items={controlledInCart} onConfirm={finalizeSale} />
     </div>
@@ -810,15 +815,21 @@ function ControlledDispenseDialog({ open, onOpenChange, items, onConfirm }: {
 // 5 wrong attempts lock PIN entry for 15 minutes; a correct PIN returns a
 // one-sale authorization that the database requires for a Cashier's
 // Poisons Register entry, and the authorizing pharmacist is recorded.
+// STEP 37d-3b: the PIN is checked for the branch the sale is made in: only a
+// pharmacist who works in that branch (or the Owner) can approve it, and the
+// approval is only valid for that branch's Poisons Register.
 type PinResult = {
   ok?: boolean; authorization_id?: string; pharmacist?: string;
-  reason?: "format" | "wrong_pin" | "locked"; attempts_left?: number; minutes?: number;
+  reason?: "format" | "wrong_pin" | "locked" | "not_in_branch"; attempts_left?: number; minutes?: number;
+  branch?: string; // STEP 37d-3b: the branch's name (not_in_branch)
 };
 
-function PinAuthDialog({ open, onOpenChange, onAuthorized }: {
+function PinAuthDialog({ open, onOpenChange, onAuthorized, branchId, branchName }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   onAuthorized: (authorizationId: string) => void;
+  branchId: string | null;   // STEP 37d-3b: the branch of the sale (null: the person's branch)
+  branchName: string;        // STEP 37d-3b: shown when the pharmacy has several branches
 }) {
   const [pin, setPin] = useState("");
   const [loading, setLoading] = useState(false);
@@ -828,7 +839,7 @@ function PinAuthDialog({ open, onOpenChange, onAuthorized }: {
     if (pin.length !== 4 || !/^\d{4}$/.test(pin)) { toast.error("Enter a valid 4-digit PIN"); return; }
     setLoading(true);
     try {
-      const { data, error } = await (supabase.rpc as any)("verify_pharmacist_pin", { p_pin: pin });
+      const { data, error } = await (supabase.rpc as any)("verify_pharmacist_pin", { p_pin: pin, p_branch_id: branchId }); // STEP 37d-3b: + branch
       if (error) {
         toast.error(`The PIN could not be checked: ${error.message}. Check the connection and try again.`, { duration: 8000 });
         return;
@@ -843,6 +854,11 @@ function PinAuthDialog({ open, onOpenChange, onAuthorized }: {
       setPin("");
       if (r.reason === "locked") {
         toast.error(`Too many wrong PINs. PIN entry is locked for ${r.minutes ?? 15} minute(s). Every attempt is recorded in the Audit Trail.`, { duration: 10000 });
+      } else if (r.reason === "not_in_branch") {
+        // STEP 37d-3b: the PIN is right, but its pharmacist does not work in this branch
+        const left = r.attempts_left ?? 0;
+        toast.error(`This PIN belongs to a pharmacist who does not work in ${r.branch || "this branch"}. Ask a pharmacist of this branch, or the Owner, to enter their PIN. ` +
+          (left > 0 ? `${left} attempt${left === 1 ? "" : "s"} left before a 15-minute lock.` : "PIN entry is now locked for 15 minutes."), { duration: 10000 });
       } else if (r.reason === "wrong_pin") {
         const left = r.attempts_left ?? 0;
         toast.error(left > 0
@@ -866,6 +882,12 @@ function PinAuthDialog({ open, onOpenChange, onAuthorized }: {
           This sale contains controlled substances. A pharmacist must enter their PIN to authorize.
           The pharmacist will be recorded in the Poisons Register as authorizing this sale.
         </p>
+        {/* STEP 37d-3b: only a pharmacist of this branch (or the Owner) can approve */}
+        {branchName && (
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Building2 className="h-3.5 w-3.5 shrink-0" /> <span>Branch: <span className="font-medium text-foreground">{branchName}</span> · a pharmacist who works here, or the Owner</span>
+          </p>
+        )}
         <div className="space-y-3 py-2">
           <Label className="text-xs">Pharmacist PIN (4 digits)</Label>
           <Input type="password" inputMode="numeric" maxLength={4} placeholder="••••" value={pin}
