@@ -8,12 +8,13 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { store, useStore, usePlan, GRACE_PERIOD_DAYS, explainLoadError } from "@/lib/store"; // STEP 35c: one grace-period length; STEP 36j: explainLoadError
+import { store, useStore, usePlan, GRACE_PERIOD_DAYS, explainLoadError, useBranch, type Branch, type BranchDetails } from "@/lib/store"; // STEP 35c: one grace-period length; STEP 36j: explainLoadError; STEP 37d-4: + branches
 import { toast } from "sonner";
-import { Building2, Upload, ImageIcon, User, Shield, FileCheck2, KeyRound, LogOut, CheckCircle2, XCircle, Eye, EyeOff, Users, Mail, Trash2, ToggleLeft, ToggleRight, CreditCard, AlertTriangle, Zap, Check } from "lucide-react";
+import { Building2, Upload, ImageIcon, User, Shield, FileCheck2, KeyRound, LogOut, CheckCircle2, XCircle, Eye, EyeOff, Users, Mail, Trash2, ToggleLeft, ToggleRight, CreditCard, AlertTriangle, Zap, Check, Store, Plus, Pencil, MapPin, Phone, RotateCcw, Ban } from "lucide-react"; // STEP 37d-4: + Store, Plus, Pencil, MapPin, Phone, RotateCcw, Ban
 import { supabase } from "@/integrations/supabase/client";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"; // STEP 37d-4
 import { format } from "date-fns";
 import { useSearchParams } from "react-router-dom";
 import { ApiKeysTab } from "@/components/ApiKeysTab"; // STEP 36k
@@ -94,7 +95,10 @@ export default function Settings() {
   // the API, or when it is an API client (also when its plan has lapsed, so a
   // key can still be revoked). The database checks all of this again.
   const showApiKeys = user?.memberRole === "Owner" && (pagePlan.canApiAccess || user?.isApiClient === true);
-
+  // STEP 37d-4: only the Owner adds, changes, closes and reopens branches (the database checks it too)
+  const showBranches = user?.memberRole === "Owner";
+  const branchInfo = useBranch();
+  const severalBranches = branchInfo.loaded && branchInfo.branches.length > 1; // the pharmacy has (or had) more than one
   // FIX: supports deep-linking from the sidebar's "Upgrade" link
   // (?tab=billing) straight into this tab, instead of landing on Details
   // and making the Owner hunt for it.
@@ -106,11 +110,21 @@ export default function Settings() {
       ? "team"
       : requestedTab === "api" && showApiKeys // STEP 36k
       ? "api"
+      : requestedTab === "branches" && showBranches // STEP 37d-4
+      ? "branches"
       : "details";
+  // STEP 37d-4: the open tab is kept here, so a button on one tab can open another
+  const [tab, setTab] = useState(initialTab);
 
   useEffect(() => {
     setDraft(normalize(settings));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // STEP 37d-4: the address, phone and licence are also the Main branch's: when
+  // they are changed in Settings → Branches, this tab shows the new ones (so
+  // saving this tab later does not put the old ones back)
+  useEffect(() => {
+    setDraft((d) => ({ ...d, address: settings.address, phone: settings.phone, premiseLicense: settings.premiseLicense ?? "" }));
+  }, [settings.address, settings.phone, settings.premiseLicense]);
 
   const uploadLogo = async (file: File | undefined) => {
     if (!file) return;
@@ -152,7 +166,7 @@ export default function Settings() {
         <p className="text-sm text-muted-foreground">Manage pharmacy details, branding, security and compliance preferences</p>
       </div>
 
-      <Tabs defaultValue={initialTab}>
+      <Tabs value={tab} onValueChange={setTab} /* STEP 37d-4: was defaultValue */>
         <TabsList className="flex flex-wrap h-auto">
           <TabsTrigger value="details"><Building2 className="mr-1.5 h-4 w-4" />Pharmacy Details</TabsTrigger>
           <TabsTrigger value="branding"><ImageIcon className="mr-1.5 h-4 w-4" />Branding & Logo</TabsTrigger>
@@ -163,6 +177,9 @@ export default function Settings() {
           )}
           {isOwnerOrLegacyAdmin && (
             <TabsTrigger value="team"><Users className="mr-1.5 h-4 w-4" />Team</TabsTrigger>
+          )}
+          {showBranches && ( /* STEP 37d-4 */
+            <TabsTrigger value="branches"><Store className="mr-1.5 h-4 w-4" />Branches</TabsTrigger>
           )}
           {showApiKeys && ( /* STEP 36k */
             <TabsTrigger value="api"><KeyRound className="mr-1.5 h-4 w-4" />API Keys</TabsTrigger>
@@ -180,6 +197,16 @@ export default function Settings() {
                 <div><Label>Email</Label><Input value={draft.email || ""} onChange={(e) => setDraft({ ...draft, email: e.target.value })} /></div>
                 <div className="md:col-span-2"><Label>Premise / PCN License</Label><Input value={draft.premiseLicense || ""} onChange={(e) => setDraft({ ...draft, premiseLicense: e.target.value })} /></div>
               </div>
+              {/* STEP 37d-4: with several branches, say whose address, phone and licence these are */}
+              {severalBranches && (
+                <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
+                  <Store className="mt-px h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    The address, phone and PCN licence here are the <span className="font-medium text-foreground">Main branch's</span> (they print on its receipts and reports).
+                    {" "}Each other branch has its own{showBranches ? <>, in <button type="button" className="font-medium text-primary underline-offset-2 hover:underline" onClick={() => setTab("branches")}>Settings → Branches</button></> : " (the Owner sets them in Settings → Branches)"}.
+                  </span>
+                </p>
+              )}
               <div className="flex justify-end">
                 <Button onClick={() => { store.updateSettings(draft); toast.success("Pharmacy details saved"); }}>Save changes</Button>
               </div>
@@ -312,6 +339,12 @@ export default function Settings() {
         {showApiKeys && ( /* STEP 36k */
           <TabsContent value="api">
             <ApiKeysTab />
+          </TabsContent>
+        )}
+
+        {showBranches && ( /* STEP 37d-4 */
+          <TabsContent value="branches">
+            <BranchesTab onSeePlans={() => setTab("billing")} onGoToTeam={() => setTab("team")} />
           </TabsContent>
         )}
       </Tabs>
@@ -1020,6 +1053,13 @@ function TeamTab({ organizationName }: { organizationName: string }) {
   // FIX: seat price is no longer hardcoded — fetched from plan_config so
   // retryPayment always charges the real, current per-seat price.
   const [seatPriceKobo, setSeatPriceKobo] = useState<number | null>(null);
+  // STEP 37d-4: the branches each staff member works in (shown when the
+  // pharmacy has, or had, more than one branch). The Owner works in all.
+  const branchInfo = useBranch();
+  const showBranchCol = branchInfo.loaded && branchInfo.branches.length > 1;
+  const [links, setLinks] = useState<Record<string, string[]> | null>({});
+  const [branchEdit, setBranchEdit] = useState<{ member: Member; ids: string[] } | null>(null);
+  const [branchSaving, setBranchSaving] = useState(false);
 
   usePaystack();
 
@@ -1036,6 +1076,16 @@ function TeamTab({ organizationName }: { organizationName: string }) {
         .order("created_at", { ascending: true });
       error = res.error;
       if (!error) { setMembers(res.data || []); setLoadError(null); }
+      // STEP 37d-4: who works in which branch (only needed with several branches)
+      if (!error) {
+        const lr = await (supabase.from as any)("membership_branches").select("membership_id, branch_id").eq("organization_id", organizationId);
+        if (lr.error) setLinks(null);
+        else {
+          const map: Record<string, string[]> = {};
+          for (const l of (lr.data || []) as any[]) (map[l.membership_id] ||= []).push(l.branch_id);
+          setLinks(map);
+        }
+      }
     } catch (e: any) {
       error = { message: e?.message || "Network error" };
     }
@@ -1256,6 +1306,28 @@ function TeamTab({ organizationName }: { organizationName: string }) {
     setRemoveTarget(null);
   };
 
+  // STEP 37d-4: change the branches a Pharmacist or Cashier works in (at least
+  // one open branch; the database checks it and records it in the Audit Trail)
+  const branchName = (id: string) => {
+    const br = branchInfo.branches.find((x) => x.id === id);
+    return br ? br.name + (br.status === "closed" ? " (closed)" : "") : "a removed branch";
+  };
+  const openBranchesOf = (m: Member) => (links?.[m.id] || []).filter((id) => branchInfo.branches.some((x) => x.id === id && x.status === "open"));
+  const saveBranches = async () => {
+    if (!branchEdit || branchSaving) return;
+    if (branchEdit.ids.length === 0) { toast.error("Choose at least one branch"); return; }
+    setBranchSaving(true);
+    try {
+      const r = await store.setStaffBranches(branchEdit.member.id, branchEdit.ids);
+      if (r.ok === false) { toast.error(r.error, { duration: 10000 }); return; }
+      setLinks((prev) => ({ ...(prev || {}), [branchEdit.member.id]: [...branchEdit.ids] }));
+      toast.success(`${branchEdit.member.invited_email || "Staff member"} now works in: ${branchEdit.ids.map(branchName).join(", ")}`);
+      setBranchEdit(null);
+    } finally {
+      setBranchSaving(false);
+    }
+  };
+
   const removedCount = members.filter((m) => m.status === "removed").length;
   const currentCount = members.length - removedCount;
 
@@ -1272,6 +1344,7 @@ function TeamTab({ organizationName }: { organizationName: string }) {
               {isApiClient /* STEP 36f */
                 ? `This pharmacy uses PharmaGuard through the API, so its staff are Pharmacists only: they sign Poisons Register entries sent through the API with their PIN. Your plan includes ${includedStaff === -1 ? "unlimited" : includedStaff}; each extra Pharmacist has a monthly seat fee, charged to your saved card or paid via Paystack.`
                 : "A seat fee applies per staff member. You'll be charged immediately if a saved card is on file, otherwise you'll complete payment via Paystack."}
+              {showBranchCol && " New staff start in the Main branch; choose their branches in the list below."/* STEP 37d-4 */}
             </p>
           </div>
           <div className="flex flex-col sm:flex-row gap-3">
@@ -1327,6 +1400,7 @@ function TeamTab({ organizationName }: { organizationName: string }) {
                     <th className="px-4 py-3 font-medium">Email</th>
                     <th className="px-4 py-3 font-medium">Role</th>
                     <th className="px-4 py-3 font-medium">Status</th>
+                    {showBranchCol && <th className="px-4 py-3 font-medium">Branches</th> /* STEP 37d-4 */}
                     <th className="px-4 py-3 font-medium">Payment</th>
                     <th className="px-4 py-3 font-medium text-center">See Margins</th>
                     <th className="px-4 py-3 font-medium text-right">Actions</th>
@@ -1344,6 +1418,30 @@ function TeamTab({ organizationName }: { organizationName: string }) {
                       <td className="px-4 py-3">
                         <Badge className={`text-xs border ${statusColor(m.status)}`}>{m.status}</Badge>
                       </td>
+                      {showBranchCol && ( /* STEP 37d-4: where each person works */
+                        <td className="px-4 py-3 text-xs">
+                          {m.role === "Owner" ? (
+                            <span className="text-muted-foreground">All branches</span>
+                          ) : m.status === "removed" ? (
+                            <span className="text-muted-foreground/40">—</span>
+                          ) : links === null ? (
+                            <span className="text-muted-foreground">Could not load</span>
+                          ) : (
+                            <div className="flex min-w-[10rem] flex-col items-start gap-1">
+                              {(links[m.id] || []).length > 0
+                                ? <span>{(links[m.id] || []).map(branchName).join(", ")}</span>
+                                : null}
+                              {openBranchesOf(m).length === 0 && (
+                                <Badge className="border border-red-500/30 bg-red-500/15 text-[10px] text-red-400">No open branch: cannot sell</Badge>
+                              )}
+                              <Button variant="outline" size="sm" className="h-6 px-2 text-xs"
+                                onClick={() => setBranchEdit({ member: m, ids: openBranchesOf(m) })}>
+                                Change
+                              </Button>
+                            </div>
+                          )}
+                        </td>
+                      )}
                       <td className="px-4 py-3">
                         {m.role === "Owner" ? (
                           <span className="text-muted-foreground/40 text-xs">—</span>
@@ -1411,6 +1509,48 @@ function TeamTab({ organizationName }: { organizationName: string }) {
         </CardContent>
       </Card>
 
+      {/* STEP 37d-4: choose the branches a staff member works in */}
+      <Dialog open={!!branchEdit} onOpenChange={(o) => { if (!o && !branchSaving) setBranchEdit(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Branches for {branchEdit?.member.invited_email || "this staff member"}</DialogTitle></DialogHeader>
+          {branchEdit && (
+            <div className="space-y-3">
+              <p className="text-xs text-muted-foreground">
+                {branchEdit.member.role === "Pharmacist"
+                  ? "They see and sell the stock of these branches, read their sales and Poisons Register, and their PIN approves controlled sales only in these branches."
+                  : "They sell from these branches and see only their sales."}
+              </p>
+              <div className="space-y-1.5">
+                {branchInfo.branches.filter((x) => x.status === "open").map((br) => {
+                  const on = branchEdit.ids.includes(br.id);
+                  return (
+                    <label key={br.id} className="flex cursor-pointer items-center gap-3 rounded-md border p-2.5 text-sm hover:bg-muted/30">
+                      <input type="checkbox" className="h-4 w-4 accent-primary" checked={on}
+                        onChange={() => setBranchEdit({ ...branchEdit, ids: on ? branchEdit.ids.filter((x) => x !== br.id) : [...branchEdit.ids, br.id] })} />
+                      <span className="flex-1">{br.name}{br.isMain ? " (Main)" : ""}</span>
+                    </label>
+                  );
+                })}
+              </div>
+              {(() => {
+                const closedOnes = (links?.[branchEdit.member.id] || []).filter((id) => branchInfo.branches.some((x) => x.id === id && x.status === "closed"));
+                return closedOnes.length > 0
+                  ? <p className="text-xs text-muted-foreground">Closed branches cannot be chosen; saving also takes them off {closedOnes.map((id) => branchInfo.branches.find((x) => x.id === id)?.name).join(", ")}.</p>
+                  : branchInfo.branches.some((x) => x.status === "closed")
+                  ? <p className="text-xs text-muted-foreground">Closed branches cannot be chosen.</p>
+                  : null;
+              })()}
+            </div>
+          )}
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setBranchEdit(null)} disabled={branchSaving}>Cancel</Button>
+            <Button onClick={saveBranches} disabled={branchSaving || !branchEdit || branchEdit.ids.length === 0}>
+              {branchSaving ? "Saving…" : "Save"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <AlertDialog open={!!removeTarget} onOpenChange={() => setRemoveTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -1429,6 +1569,272 @@ function TeamTab({ organizationName }: { organizationName: string }) {
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction className="bg-red-600 hover:bg-red-700" onClick={() => removeTarget && removeMember(removeTarget)}>
               Remove
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
+// ── BranchesTab (STEP 37d-4) ──────────────────────────────────────────────────
+// The Owner's branches. Each branch is its own premises, with its own address,
+// phone and PCN premises licence (printed on its receipts, Poisons Register
+// and inspection reports), its own stock and its own staff. The Owner adds a
+// branch (as many open branches as the plan allows), changes a branch's
+// details, and closes or reopens a branch. The Main branch always stays open,
+// and its address, phone and licence are the pharmacy's (Pharmacy Details).
+// The database checks every change and records it in the Audit Trail.
+type BranchStaff = { id: string; role: string; status: string; label: string };
+const emptyBranchForm: BranchDetails = { name: "", address: "", phone: "", premiseLicense: "" };
+
+function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoToTeam: () => void }) {
+  const b = useBranch();
+  const plan = usePlan();
+  const user = useStore((s) => s.user);
+  const organizationId = user?.organizationId ?? "";
+  const limit = plan.branchLimit; // open branches the plan allows, the Main branch included (-1 = no limit)
+  const openCount = b.branches.filter((x) => x.status === "open").length;
+  const atLimit = limit !== -1 && openCount >= limit;
+  const overLimit = limit !== -1 && openCount > limit; // e.g. after moving to a smaller plan
+  const [editing, setEditing] = useState<{ id: string | null; isMain: boolean; form: BranchDetails } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [closing, setClosing] = useState<Branch | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [reloading, setReloading] = useState(false);
+  // who works where (to show the staff of each branch, and who would be left
+  // without an open branch when one closes); null = could not be loaded
+  const [staff, setStaff] = useState<BranchStaff[] | null>([]);
+  const [links, setLinks] = useState<{ membership_id: string; branch_id: string }[]>([]);
+
+  const loadStaff = useCallback(async () => {
+    if (!organizationId) return;
+    try {
+      const [mR, lR] = await Promise.all([
+        (supabase.from as any)("memberships").select("id, role, status, invited_email, user_id").eq("organization_id", organizationId),
+        (supabase.from as any)("membership_branches").select("membership_id, branch_id").eq("organization_id", organizationId),
+      ]);
+      if (mR.error || lR.error) { setStaff(null); return; }
+      setStaff(((mR.data || []) as any[])
+        .filter((m) => m.role !== "Owner" && m.status !== "removed")
+        .map((m) => ({ id: m.id, role: m.role, status: m.status, label: m.invited_email || "Staff member" })));
+      setLinks(lR.data || []);
+    } catch {
+      setStaff(null);
+    }
+  }, [organizationId]);
+  useEffect(() => { void loadStaff(); }, [loadStaff, b.branches]);
+
+  const staffOf = (branchId: string) => (staff || []).filter((m) => links.some((l) => l.membership_id === m.id && l.branch_id === branchId));
+  // staff whose only OPEN branch is this one (closing it leaves them without a branch)
+  const onlyHere = (branchId: string) => staffOf(branchId).filter((m) =>
+    !links.some((l) => l.membership_id === m.id && l.branch_id !== branchId && b.branches.some((x) => x.id === l.branch_id && x.status === "open")));
+
+  const openForm = (br: Branch | null) => setEditing(br
+    ? { id: br.id, isMain: br.isMain, form: { name: br.name, address: br.address ?? "", phone: br.phone ?? "", premiseLicense: br.premiseLicense ?? "" } }
+    : { id: null, isMain: false, form: { ...emptyBranchForm } });
+
+  const save = async () => {
+    if (!editing || saving) return;
+    const f = editing.form;
+    if (!f.name.trim()) { toast.error("Give the branch a name"); return; }
+    setSaving(true);
+    try {
+      const r = editing.id ? await store.updateBranch(editing.id, f) : await store.createBranch(f);
+      if (r.ok === false) { toast.error(r.error, { duration: 10000 }); return; }
+      toast.success(editing.id ? `${f.name.trim()}: details saved` : `${f.name.trim()} added. Choose its staff in the Team tab.`, { duration: 8000 });
+      setEditing(null);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const setStatus = async (br: Branch, status: "open" | "closed") => {
+    if (busyId) return;
+    setBusyId(br.id);
+    try {
+      const r = await store.setBranchStatus(br.id, status);
+      if (r.ok === false) { toast.error(r.error, { duration: 10000 }); return; }
+      toast.success(status === "closed"
+        ? `${br.name} closed. Its records and stock are kept; you can reopen it at any time.`
+        : `${br.name} reopened. Its staff can use it again.`, { duration: 8000 });
+    } finally {
+      setBusyId(null);
+      setClosing(null);
+    }
+  };
+
+  const reload = async () => {
+    setReloading(true);
+    const ok = await store.reloadBranches();
+    setReloading(false);
+    if (!ok) toast.error("The branches could not be loaded. Check the connection and try again.");
+  };
+
+  if (!b.loaded) {
+    return (
+      <Card className="shadow-card">
+        <CardContent className="flex flex-col items-center gap-3 p-6 text-center text-sm text-muted-foreground">
+          <p>The branches could not be loaded yet.</p>
+          <Button size="sm" variant="outline" onClick={reload} disabled={reloading}>{reloading ? "Loading…" : "Try again"}</Button>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  const isApiClient = user?.isApiClient === true;
+  const limitText = limit === -1
+    ? "Your plan has no limit on branches."
+    : limit <= 1
+    ? (isApiClient ? "Your plan has one branch: the Main branch." : "Your plan has one branch: the Main branch. More branches come with the Pro plan.")
+    : `Your plan allows ${limit} open branches: the Main branch and ${limit - 1} more. ${openCount} open now.`;
+
+  return (
+    <div className="space-y-4">
+      <Card className="shadow-card">
+        <CardContent className="space-y-3 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-sm font-medium"><Store className="h-4 w-4 text-primary" /> Branches</div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Each branch is its own premises: its own address, phone and PCN premises licence (printed on its receipts, Poisons Register and inspection reports), its own stock and its own staff.
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">{limitText}</p>
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-2">
+              {limit !== -1 && limit <= 1 && !isApiClient && (
+                <Button size="sm" variant="outline" onClick={onSeePlans}><Zap className="mr-1.5 h-4 w-4" />See plans</Button>
+              )}
+              {(limit === -1 || limit > 1) && (
+                <Button size="sm" onClick={() => openForm(null)} disabled={atLimit} title={atLimit ? "Your plan's branches are all open" : undefined}>
+                  <Plus className="mr-1.5 h-4 w-4" />Add branch
+                </Button>
+              )}
+            </div>
+          </div>
+          {atLimit && limit > 1 && !overLimit && (
+            <p className="text-xs text-muted-foreground">All {limit} branches your plan allows are open. To add another, close one first, or contact PharmaGuard NG for more.</p>
+          )}
+          {overLimit && (
+            <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+              <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0 text-amber-500" />
+              <span>Your plan allows {limit} open branch{limit === 1 ? "" : "es"}, and {openCount} are open. Close the branch{openCount - limit === 1 ? "" : "es"} you no longer use. New branches cannot be added or reopened until then.</span>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <div className="grid gap-3 md:grid-cols-2">
+        {b.branches.map((br) => {
+          const people = staffOf(br.id);
+          const closed = br.status === "closed";
+          return (
+            <Card key={br.id} className={`shadow-card ${closed ? "opacity-70" : ""}`}>
+              <CardContent className="space-y-2 p-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Building2 className="h-4 w-4 shrink-0 text-primary" />
+                  <span className="font-semibold">{br.name}</span>
+                  {br.isMain && <Badge variant="outline" className="text-[10px]">Main</Badge>}
+                  <Badge variant="outline" className={closed ? "border-muted-foreground/40 text-muted-foreground" : "border-success text-success"}>{closed ? "Closed" : "Open"}</Badge>
+                </div>
+                <div className="space-y-1 text-xs text-muted-foreground">
+                  <p className="flex items-start gap-1.5"><MapPin className="mt-px h-3.5 w-3.5 shrink-0" /><span>{br.address || "No address yet"}</span></p>
+                  <p className="flex items-start gap-1.5"><Phone className="mt-px h-3.5 w-3.5 shrink-0" /><span>{br.phone || "No phone yet"}</span></p>
+                  <p className="flex items-start gap-1.5">
+                    <FileCheck2 className="mt-px h-3.5 w-3.5 shrink-0" />
+                    {br.premiseLicense
+                      ? <span>PCN premises licence: <span className="font-medium text-foreground">{br.premiseLicense}</span></span>
+                      : <span className="text-amber-600 dark:text-amber-400">No PCN premises licence yet: add it, it prints on this branch's receipts, register and reports</span>}
+                  </p>
+                  <p className="flex items-start gap-1.5">
+                    <Users className="mt-px h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {staff === null ? "Staff could not be loaded"
+                        : people.length === 0 ? "No staff yet (the Owner works in every branch)"
+                        : `${people.length} staff: ${people.map((m) => m.label).join(", ")}`}
+                      {" "}<button type="button" className="text-primary underline-offset-2 hover:underline" onClick={onGoToTeam}>Change in Team</button>
+                    </span>
+                  </p>
+                  {br.isMain && <p className="pl-5">Its address, phone and licence are also your pharmacy's (Pharmacy Details). It always stays open.</p>}
+                  {closed && <p className="pl-5">Closed: its sales, Poisons Register and stock are kept. Nobody can sell from it or change its stock until it is reopened.</p>}
+                </div>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Button size="sm" variant="outline" onClick={() => openForm(br)}><Pencil className="mr-1.5 h-3.5 w-3.5" />Edit details</Button>
+                  {!br.isMain && (closed
+                    ? <Button size="sm" variant="outline" onClick={() => setStatus(br, "open")} disabled={busyId === br.id || atLimit}
+                        title={atLimit ? "Your plan's branches are all open: close another first" : undefined}>
+                        <RotateCcw className="mr-1.5 h-3.5 w-3.5" />{busyId === br.id ? "Reopening…" : "Reopen"}
+                      </Button>
+                    : <Button size="sm" variant="ghost" className="text-red-500 hover:bg-red-500/10 hover:text-red-500" onClick={() => setClosing(br)} disabled={busyId === br.id}>
+                        <Ban className="mr-1.5 h-3.5 w-3.5" />Close branch
+                      </Button>)}
+                </div>
+              </CardContent>
+            </Card>
+          );
+        })}
+      </div>
+
+      {/* add a branch / change a branch's details */}
+      <Dialog open={!!editing} onOpenChange={(o) => { if (!o && !saving) setEditing(null); }}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader><DialogTitle>{editing?.id ? `Edit ${editing.form.name || "branch"}` : "Add a branch"}</DialogTitle></DialogHeader>
+          {editing && (
+            <div className="space-y-3">
+              <div><Label>Branch name *</Label>
+                <Input value={editing.form.name} maxLength={100} placeholder="e.g. Ikeja branch"
+                  onChange={(e) => setEditing({ ...editing, form: { ...editing.form, name: e.target.value } })} /></div>
+              <div><Label>Address</Label>
+                <Textarea rows={2} value={editing.form.address} maxLength={500}
+                  onChange={(e) => setEditing({ ...editing, form: { ...editing.form, address: e.target.value } })} /></div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div><Label>Phone</Label>
+                  <Input value={editing.form.phone} maxLength={50}
+                    onChange={(e) => setEditing({ ...editing, form: { ...editing.form, phone: e.target.value } })} /></div>
+                <div><Label>PCN premises licence</Label>
+                  <Input value={editing.form.premiseLicense} maxLength={100}
+                    onChange={(e) => setEditing({ ...editing, form: { ...editing.form, premiseLicense: e.target.value } })} /></div>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {editing.isMain
+                  ? "These are also your pharmacy's address, phone and licence (Pharmacy Details): changing them here changes them there too."
+                  : editing.id
+                  ? "The licence prints on this branch's receipts, Poisons Register and inspection reports."
+                  : "Each branch needs its own PCN premises licence. You can add it now or later. After adding the branch, choose its staff in the Team tab; its stock starts at 0."}
+              </p>
+            </div>
+          )}
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setEditing(null)} disabled={saving}>Cancel</Button>
+            <Button onClick={save} disabled={saving || !editing?.form.name.trim()}>
+              {saving ? "Saving…" : editing?.id ? "Save changes" : "Add branch"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* confirm before closing a branch */}
+      <AlertDialog open={!!closing} onOpenChange={(o) => { if (!o && !busyId) setClosing(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Close {closing?.name}?</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2 text-sm text-muted-foreground">
+                <p>Its sales, Poisons Register entries and stock are kept, and you can reopen it at any time. While it is closed, nobody can sell from it or change its stock, and its staff cannot use it.</p>
+                <p>Its stock stays recorded under it and still counts in the "All branches" totals.</p>
+                {closing && onlyHere(closing.id).length > 0 && (
+                  <p className="font-medium text-amber-600 dark:text-amber-400">
+                    {onlyHere(closing.id).map((m) => m.label).join(", ")} work{onlyHere(closing.id).length === 1 ? "s" : ""} only in this branch and will not be able to sell until you add them to another branch in Team.
+                  </p>
+                )}
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={!!busyId}>Keep it open</AlertDialogCancel>
+            <AlertDialogAction className="bg-red-600 hover:bg-red-700" disabled={!!busyId}
+              onClick={(e: React.MouseEvent) => { e.preventDefault(); if (closing) void setStatus(closing, "closed"); }}>
+              {busyId ? "Closing…" : "Close branch"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
