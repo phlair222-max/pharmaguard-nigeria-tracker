@@ -6,11 +6,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { useStore, store, usePlan } from "@/lib/store";
+import { useStore, store, usePlan, useBranchProducts, useBranchSales, useBranchDispenses, useBranchAudit, useBranchScope } from "@/lib/store"; // STEP 37d-3b: + branch
 import { canSeeMargins } from "@/lib/permissions";
 import { NGN, expiryStatus, daysUntil } from "@/lib/format";
 import { format, startOfDay } from "date-fns";
-import { FileDown, FileText, ShieldCheck, History, Loader2 } from "lucide-react";
+import { FileDown, FileText, ShieldCheck, History, Loader2, Building2 } from "lucide-react"; // STEP 37d-3b: + Building2
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import * as XLSX from "xlsx";
@@ -27,11 +27,16 @@ import { toast } from "sonner";
 const hasExpiry = (p: { expiry?: string | null }) => !!p.expiry && Number.isFinite(new Date(p.expiry).getTime());
 
 export default function Reports() {
-  const sales = useStore((s) => s.sales);
-  const products = useStore((s) => s.products);
-  const settings = useStore((s) => s.settings);
-  const dispenses = useStore((s) => s.controlledDispense);
-  const audit = useStore((s) => s.audit);
+  // STEP 37d-3b: everything on this page is for the branch chosen at the top
+  // of the screen ("All branches": the whole pharmacy, stock added up). The
+  // Inspection Ready PDF is per branch: it prints that branch's premises and
+  // PCN licence, its stock, its Poisons Register and its audit entries.
+  const sales = useBranchSales();
+  const products = useBranchProducts();
+  const dispenses = useBranchDispenses();
+  const audit = useBranchAudit();
+  const scope = useBranchScope();
+  const withBranch = scope.multi || scope.showBranch; // the pharmacy has (or had) several branches
   const extendedLoaded = useStore((s) => s.extendedSalesLoaded);
   // STEP 14b-2: profit, cost and margin figures only for the Owner and
   // staff with margin access (the database enforces the same rule).
@@ -57,6 +62,9 @@ export default function Reports() {
     setExtLoading(false);
     if (!result.ok) toast.error("Failed to load history: " + result.error);
   };
+
+  // STEP 37d-3b: "-ikeja-branch" / "-all-branches" in exported file names ("" with one branch)
+  const fileTag = scope.label ? "-" + scope.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") : "";
 
   const inRange = useMemo(() => {
     const f = startOfDay(new Date(from)).getTime();
@@ -111,21 +119,29 @@ export default function Reports() {
   }).sort((a, b) => b.sold - a.sold);
 
   const inspectionReadyPdf = () => {
+    // STEP 37d-3b: each branch is its own premises with its own licence and register
+    if (scope.multi && scope.all) {
+      toast.error("Each branch has its own inspection report. Choose the branch at the top of the screen first.", { duration: 8000 });
+      return;
+    }
     try {
     const doc = new jsPDF();
     const pageW = doc.internal.pageSize.getWidth();
     const s = (v: any, fb = "—") => (v === undefined || v === null || v === "" ? fb : String(v));
+    const prem = scope.premises; // STEP 37d-3b: the branch's premises (the pharmacy's with one branch)
+    const br = scope.current ? 5 : 0; // STEP 37d-3b: room for the branch's name
     doc.setFontSize(16); doc.setFont("helvetica", "bold");
-    doc.text(s(settings?.name, "Pharmacy"), pageW / 2, 16, { align: "center" });
+    doc.text(s(prem.name, "Pharmacy"), pageW / 2, 16, { align: "center" });
     doc.setFontSize(10); doc.setFont("helvetica", "normal");
-    doc.text(s(settings?.address), pageW / 2, 22, { align: "center" });
-    doc.text(`Tel: ${s(settings?.phone)}  ·  PCN License: ${s(settings?.premiseLicense)}`, pageW / 2, 27, { align: "center" });
+    if (scope.current) doc.text(`Branch: ${prem.branchName}`, pageW / 2, 22, { align: "center" });
+    doc.text(s(prem.address), pageW / 2, 22 + br, { align: "center" });
+    doc.text(`Tel: ${s(prem.phone)}  ·  PCN License: ${s(prem.premiseLicense)}`, pageW / 2, 27 + br, { align: "center" });
     doc.setFontSize(13); doc.setFont("helvetica", "bold");
-    doc.text("INSPECTION-READY COMPLIANCE REPORT", pageW / 2, 36, { align: "center" });
+    doc.text("INSPECTION-READY COMPLIANCE REPORT", pageW / 2, 36 + br, { align: "center" });
     doc.setFontSize(9); doc.setFont("helvetica", "normal");
-    doc.text(`Period: ${s(from)} to ${s(to)}  ·  Generated: ${format(new Date(), "dd MMM yyyy HH:mm")}`, pageW / 2, 41, { align: "center" });
+    doc.text(`Period: ${s(from)} to ${s(to)}  ·  Generated: ${format(new Date(), "dd MMM yyyy HH:mm")}`, pageW / 2, 41 + br, { align: "center" });
 
-    let y = 48;
+    let y = 48 + br;
     const section = (title: string) => {
       doc.setFontSize(11); doc.setFont("helvetica", "bold");
       doc.text(title, 14, y); y += 3;
@@ -182,29 +198,30 @@ export default function Reports() {
     for (let i = 1; i <= pages; i++) {
       doc.setPage(i);
       doc.setFontSize(8); doc.setTextColor(120);
-      doc.text(`${s(settings?.name, "Pharmacy")} — Inspection Report — Page ${i} of ${pages}`, pageW / 2, doc.internal.pageSize.getHeight() - 8, { align: "center" });
+      doc.text(`${s(prem.name, "Pharmacy")}${scope.current ? ` (${prem.branchName})` : ""} — Inspection Report — Page ${i} of ${pages}`, pageW / 2, doc.internal.pageSize.getHeight() - 8, { align: "center" });
     }
 
-    doc.save(`inspection-ready-${format(new Date(), "yyyy-MM-dd")}.pdf`);
+    doc.save(`inspection-ready${fileTag}-${format(new Date(), "yyyy-MM-dd")}.pdf`); // STEP 37d-3b: + branch
     } catch (err) {
       console.error("Inspection PDF failed:", err);
       alert("Failed to generate Inspection PDF: " + (err as Error)?.message);
     }
   };
 
+  // STEP 37d-3b: the branch (or "All branches") is printed on every export and is part of its file name
   const exportPDF = (title: string, head: string[], body: any[][]) => {
     const doc = new jsPDF();
     doc.setFontSize(14); doc.text("PharmaGuard NG", 14, 14);
-    doc.setFontSize(10); doc.text(title, 14, 21);
+    doc.setFontSize(10); doc.text(scope.label ? `${title} — ${scope.label}` : title, 14, 21);
     doc.text(`Generated ${format(new Date(), "dd MMM yyyy HH:mm")}`, 14, 27);
     autoTable(doc, { head: [head], body, startY: 32, styles: { fontSize: 9 }, headStyles: { fillColor: [22, 160, 110] } });
-    doc.save(`${title.toLowerCase().replace(/\s+/g, "-")}-${format(new Date(), "yyyy-MM-dd")}.pdf`);
+    doc.save(`${title.toLowerCase().replace(/\s+/g, "-")}${fileTag}-${format(new Date(), "yyyy-MM-dd")}.pdf`);
   };
   const exportXLSX = (name: string, rows: any[]) => {
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, name);
-    XLSX.writeFile(wb, `${name.toLowerCase().replace(/\s+/g, "-")}-${format(new Date(), "yyyy-MM-dd")}.xlsx`);
+    XLSX.writeFile(wb, `${name.toLowerCase().replace(/\s+/g, "-")}${fileTag}-${format(new Date(), "yyyy-MM-dd")}.xlsx`);
   };
 
   if (!plan.canReports) return <div className="p-6"><UpgradePrompt feature="Reports & Exports" requiredPlan="basic" description="Full sales reports, profit analysis, stock movement, and CSV/PDF exports." /></div>;
@@ -214,6 +231,12 @@ export default function Reports() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight md:text-3xl">Reports & Compliance</h1>
           <p className="text-sm text-muted-foreground">Generate sales, stock, expiry, movement and statutory inspection reports</p>
+          {/* STEP 37d-3b: whose figures these are */}
+          {scope.label && (
+            <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Building2 className="h-3.5 w-3.5 shrink-0" /> <span>{scope.current ? <>Branch: <span className="font-medium text-foreground">{scope.label}</span></> : "All branches together (stock added up)"}</span>
+            </p>
+          )}
         </div>
         <Button size="sm" variant="outline" onClick={inspectionReadyPdf}>
           <ShieldCheck className="mr-1 h-4 w-4" />Inspection Ready PDF
@@ -268,11 +291,12 @@ export default function Reports() {
               <div className="flex gap-2">
                 <Button size="sm" variant="outline" onClick={() => exportXLSX("Sales", inRange.map((s) => ({
                   Date: format(new Date(s.createdAt), "yyyy-MM-dd HH:mm"), Receipt: s.id.slice(0,8).toUpperCase(),
+                  ...(withBranch ? { Branch: scope.branchName(s.branchId) } : {}), // STEP 37d-3b
                   Items: s.items.length, Total: s.total, ...(showMargins ? { Profit: s.profit } : {}), Payment: s.payment, Cashier: s.cashier,
                 })))}><FileDown className="mr-1 h-4 w-4" />Excel</Button>
                 <Button size="sm" variant="outline" onClick={() => exportPDF("Sales Report",
-                  ["Date","Receipt","Items","Total", ...(showMargins ? ["Profit"] : []),"Payment"],
-                  inRange.map((s) => [format(new Date(s.createdAt), "dd MMM HH:mm"), s.id.slice(0,8).toUpperCase(), s.items.length, s.total.toFixed(2), ...(showMargins ? [s.profit != null ? s.profit.toFixed(2) : "—"] : []), s.payment])
+                  ["Date","Receipt", ...(scope.showBranch ? ["Branch"] : []),"Items","Total", ...(showMargins ? ["Profit"] : []),"Payment"],
+                  inRange.map((s) => [format(new Date(s.createdAt), "dd MMM HH:mm"), s.id.slice(0,8).toUpperCase(), ...(scope.showBranch ? [scope.branchName(s.branchId)] : []), s.items.length, s.total.toFixed(2), ...(showMargins ? [s.profit != null ? s.profit.toFixed(2) : "—"] : []), s.payment])
                 )}><FileText className="mr-1 h-4 w-4" />PDF</Button>
               </div>
             </CardHeader>
@@ -280,16 +304,17 @@ export default function Reports() {
               <div className="overflow-x-auto">
                 <Table>
                   <TableHeader><TableRow>
-                    <TableHead>Date</TableHead><TableHead>Receipt</TableHead><TableHead>Items</TableHead>
+                    <TableHead>Date</TableHead><TableHead>Receipt</TableHead>{scope.showBranch && <TableHead>Branch</TableHead> /* STEP 37d-3b */}<TableHead>Items</TableHead>
                     <TableHead className="text-right">Total</TableHead>{showMargins && <TableHead className="text-right">Profit</TableHead>}
                     <TableHead>Payment</TableHead><TableHead>Cashier</TableHead>
                   </TableRow></TableHeader>
                   <TableBody>
-                    {inRange.length === 0 && <TableRow><TableCell colSpan={showMargins ? 7 : 6} className="py-8 text-center text-sm text-muted-foreground">No sales in range</TableCell></TableRow>}
+                    {inRange.length === 0 && <TableRow><TableCell colSpan={(showMargins ? 7 : 6) + (scope.showBranch ? 1 : 0)} className="py-8 text-center text-sm text-muted-foreground">No sales in range</TableCell></TableRow>}
                     {inRange.map((s) => (
                       <TableRow key={s.id}>
                         <TableCell className="text-xs">{format(new Date(s.createdAt), "dd MMM yyyy HH:mm")}</TableCell>
                         <TableCell className="text-xs font-mono">{s.id.slice(0,8).toUpperCase()}</TableCell>
+                        {scope.showBranch && <TableCell className="whitespace-nowrap text-xs">{scope.branchName(s.branchId)}</TableCell> /* STEP 37d-3b */}
                         <TableCell>{s.items.length}</TableCell>
                         <TableCell className="text-right font-medium">{NGN(s.total)}</TableCell>
                         {showMargins && <TableCell className="text-right text-success">{s.profit != null ? NGN(s.profit) : "—"}</TableCell>}
