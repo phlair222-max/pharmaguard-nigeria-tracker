@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { Activity, ShieldAlert, HeartPulse, TrendingUp } from "lucide-react";
-import { useStore } from "@/lib/store";
+import { useBranchProducts, useBranchSales } from "@/lib/store"; // STEP 37d-3b: the chosen branch
 import { NGN, num, daysUntil } from "@/lib/format";
 
 const REGULATORY = [
@@ -46,8 +46,10 @@ function shuffle<T>(arr: T[]): T[] {
 type TickerItem = { text: string; icon: typeof Activity };
 
 function useTickerItems(): TickerItem[] {
-  const products = useStore((s) => s.products);
-  const sales = useStore((s) => s.sales);
+  // STEP 37d-3b: the figures of the branch chosen at the top of the screen
+  // ("All branches": the whole pharmacy), like the pages below the ticker
+  const products = useBranchProducts();
+  const sales = useBranchSales();
 
   return useMemo(() => {
     const today = new Date().toDateString();
@@ -116,8 +118,11 @@ export default function HeaderTicker() {
       className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden rounded-full border border-border/40 bg-muted/20 px-1.5 py-1"
       style={{ maxHeight: "32px" }}
     >
-      {/* Live pill — hidden on very small screens to give ticker max space */}
-      <div className="hidden xs:flex shrink-0 items-center gap-1 rounded-full bg-success/10 px-2 py-0.5 sm:flex">
+      {/* Live pill — hidden on very small screens to give ticker max space.
+          STEP 37d-3b (mobile check): this used "xs:", a screen size the app's
+          Tailwind setup does not have, so it did nothing — on a computer the
+          bare dot below ALSO showed beside this pill (two pulsing dots). */}
+      <div className="hidden shrink-0 items-center gap-1 rounded-full bg-success/10 px-2 py-0.5 sm:flex">
         <span className="relative flex h-1.5 w-1.5">
           <span
             className="absolute inline-flex h-full w-full animate-ping rounded-full bg-success opacity-60"
@@ -128,8 +133,8 @@ export default function HeaderTicker() {
         <span className="text-[9px] font-semibold uppercase tracking-wider text-success">Live</span>
       </div>
 
-      {/* On smallest screens show just the dot, not the word "Live" */}
-      <div className="flex xs:hidden shrink-0 items-center pl-0.5">
+      {/* On small screens (phones) show just the dot, not the word "Live" */}
+      <div className="flex shrink-0 items-center pl-0.5 sm:hidden">
         <span className="relative flex h-1.5 w-1.5">
           <span
             className="absolute inline-flex h-full w-full animate-ping rounded-full bg-success opacity-60"
