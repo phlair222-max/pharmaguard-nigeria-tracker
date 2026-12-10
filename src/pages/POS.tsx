@@ -143,6 +143,13 @@ export default function POS() {
   const products = useBranchProducts();
   const branch = useBranch();
   const sellBranch = branch.current;
+  // STEP 37d-5b: with several branches the till shows only the products this
+  // branch carries. A drug in the pharmacy's list that this branch does not
+  // carry is named, so the cashier knows it must be received here first.
+  const allProducts = useStore((s) => s.products);
+  const notCarriedHere = (scan: ReturnType<typeof parseScan>) =>
+    branch.multi && sellBranch ? allProducts.find((p) => sameBarcode(p.barcode, scan) && p.active !== false) : undefined;
+  const notCarriedMsg = (name: string) => `${name} is not in ${sellBranch?.name ?? "this branch"}'s product list, so it cannot be sold here yet. Receive its stock for this branch in Inventory first.`;
   const user = useStore((s) => s.user);
   const settings = useStore((s) => s.settings);
   const [q, setQ] = useState("");
@@ -310,6 +317,8 @@ export default function POS() {
       }
       return;
     }
+    const elsewhere = notCarriedHere(scan); // STEP 37d-5b
+    if (elsewhere) { toast.error(notCarriedMsg(elsewhere.name), { duration: 10000 }); return; }
     setQ(scan.code);
     toast.info(`Barcode ${scan.code} — no exact match, showing search results`);
   };
@@ -558,7 +567,8 @@ export default function POS() {
                       const scan = parseScan(q); // STEP 37d-2c: also the square code (batch and expiry)
                       if (term && products.some((p) => sameBarcode(p.barcode, scan))) { e.preventDefault(); onBarcodeScanned(q); setQ(""); return; }
                       if (scan.isGs1 || (/^\d{8,14}$/.test(term) && !products.some((p) => p.name.toLowerCase().includes(term) || (p.nafdac || "").toLowerCase().includes(term)))) {
-                        toast.error(`No product has the barcode ${scan.code}. Save it in Inventory (Barcode field) first.`);
+                        const elsewhere = notCarriedHere(scan); // STEP 37d-5b
+                        toast.error(elsewhere ? notCarriedMsg(elsewhere.name) : `No product has the barcode ${scan.code}. Save it in Inventory (Barcode field) first.`);
                         setQ("");
                         return;
                       }
@@ -603,7 +613,11 @@ export default function POS() {
               <div className="lg:max-h-[60vh] lg:overflow-auto pr-1">
                 <div className="grid grid-cols-2 gap-2 md:grid-cols-3">
                   {pageResults.length === 0 && (
-                    <div className="col-span-full py-8 text-center text-sm text-muted-foreground">No products match</div>
+                    <div className="col-span-full py-8 text-center text-sm text-muted-foreground">
+                      {products.length === 0 && branch.multi && sellBranch /* STEP 37d-5b: a new branch starts with no products */
+                        ? `${sellBranch.name} has no products yet. Receive stock for it in Inventory, and the products appear here.`
+                        : "No products match"}
+                    </div>
                   )}
                   {pageResults.map((p) => {
                     const s = expiryStatus(p.expiry);
