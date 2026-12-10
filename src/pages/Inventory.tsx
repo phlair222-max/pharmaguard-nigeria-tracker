@@ -14,7 +14,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Plus, Pencil, Trash2, PackagePlus, Search, Upload, Download, AlertTriangle, ArrowUp, ArrowDown, ArrowUpDown, ShieldAlert, ScanLine, Camera, Pill, ShoppingBasket, GraduationCap, MapPin, Archive, ChevronLeft, ChevronRight, Lock, Building2 } from "lucide-react"; // STEP 37d-2: + Building2
+import { Plus, Pencil, Trash2, PackagePlus, Search, Upload, Download, AlertTriangle, ArrowUp, ArrowDown, ArrowUpDown, ShieldAlert, ScanLine, Camera, Pill, ShoppingBasket, GraduationCap, MapPin, Archive, ChevronLeft, ChevronRight, Lock, Building2, ListPlus, ListMinus } from "lucide-react"; // STEP 37d-2: + Building2; STEP 37d-5b: + ListPlus, ListMinus
 import { store, useStore, Product, salesVelocityMap, movementSpeed, useBranch, useBranchProducts, useBranchSales, BRANCHES_NOT_LOADED, type StockChange } from "@/lib/store"; // STEP 37d-2: + branches; STEP 37d-3b: + useBranchSales
 import { NGN, expiryTier, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format"; // STEP 36f: expiryBadgeClass no longer used here
 import { toast } from "sonner";
@@ -176,6 +176,16 @@ type ImportPlan = {
 const BRANCH_KEYS = new Set<string>(["quantity", "reorderLevel", "reorderQuantity", "shelfAisle", "shelfShelf", "shelfBin", "lastRestocked"]);
 const blank = (v: unknown) => v === undefined || v === null || v === "";
 const sameValue = (a: unknown, b: unknown) => (blank(a) && blank(b)) || a === b;
+// STEP 37d-5b: a product as the edit form needs it: the product's own (shared)
+// selling price, not the branch's, and none of the screen-only fields, so
+// saving never turns a branch price into everyone's price
+function forEdit(p: Product): Product {
+  const { carried: _c, sharedPrice, stockSellValue: _v, ...rest } = p;
+  return { ...rest, sellingPrice: sharedPrice ?? p.sellingPrice };
+}
+// STEP 37d-5b: "Healthy stock" = above its reorder level, and its expiry date
+// more than 90 days away (a product with no expiry date on file is not counted)
+const HEALTHY_DAYS = 90;
 
 export default function Inventory() {
   // STEP 37d-2: the stock, reorder level, shelf and last-restocked date shown are
@@ -186,6 +196,17 @@ export default function Inventory() {
   const branch = useBranch();
   const stockLocked = branch.isAll;
   const stockBranch = branch.current;
+  // STEP 37d-5b: with several open branches, each branch shows only the products
+  // it carries (a new branch starts empty). "All products" adds the rest of
+  // the pharmacy's list, marked "Not in list", to add from. The shared list
+  // (allProducts) is also what duplicates, scans and CSV rows are matched against,
+  // so a drug already in the pharmacy's list is never added a second time.
+  const allProducts = useBranchProducts({ all: true });
+  const listMode = branch.multi && !stockLocked && !!stockBranch;
+  const [showAll, setShowAll] = useState(false);
+  const shown = listMode && showAll ? allProducts : products;
+  const [listBusy, setListBusy] = useState(false);
+  const [bulk, setBulk] = useState<{ kind: "add" | "remove"; ids: string[] } | null>(null);
   // STEP 37d-3b: Fast / Medium / Slow from the sales of the branch shown (as its stock)
   const sales = useBranchSales();
   const suppliers = useStore((s) => s.suppliers);
@@ -199,6 +220,11 @@ export default function Inventory() {
   // through the API (the database refuses it too since Step 36b)
   const isApiClient = user?.isApiClient === true;
   const canEdit = canEditProducts(resolveEffectiveRole(user), isApiClient);
+  // STEP 37d-5b: a branch's own prices: the Owner, in a branch other than the
+  // Main branch (which always sells at the product's own price)
+  const canPrice = canEdit && user?.memberRole === "Owner" && listMode && !!stockBranch && !stockBranch.isMain;
+  const [branchPriceText, setBranchPriceText] = useState("");
+  const [branchPriceWas, setBranchPriceWas] = useState<number | null>(null);
   const [params, setParams] = useSearchParams();
   const filter = params.get("filter") || "all";
   // STEP 23a: filters that follow the Dashboard expiry rule (see the list below).
@@ -313,11 +339,11 @@ export default function Inventory() {
   // like "Psychiatric"). Before, such products could not be found with the
   // category filter, and the form showed them as "Others".
   const CATEGORIES = useMemo(() => {
-    const used = Array.from(new Set(products.map((p) => (p.category || "").trim()).filter(Boolean)));
+    const used = Array.from(new Set(allProducts.map((p) => (p.category || "").trim()).filter(Boolean))); // STEP 37d-5b: the whole list
     const known = new Set([...DEFAULT_CATEGORIES, ...customCats, "Others"]);
     const extra = used.filter((c) => !known.has(c)).sort((a, b) => a.localeCompare(b));
     return [...DEFAULT_CATEGORIES, ...customCats, ...extra, "Others"];
-  }, [customCats, products]);
+  }, [customCats, allProducts]);
   // STEP 25d: "custom mode" = the person chose "Others" and is typing a new
   // category. Tracked on its own, so a category that is simply not in the
   // list (e.g. just copied from a NEML medicine) is shown as itself.
@@ -333,7 +359,7 @@ export default function Inventory() {
   const velocity = useMemo(() => salesVelocityMap(sales, 30), [sales]);
 
   const list = useMemo(() => {
-    const filtered = products.filter((p) => {
+    const filtered = shown.filter((p) => { // STEP 37d-5b: shown = the branch's list, or all products
       const isActive = p.active !== false;
       // STEP 23a: the expiry filters use the SAME rule as the Dashboard alerts:
       // only stock with quantity > 0, and active AND archived products
@@ -353,6 +379,10 @@ export default function Inventory() {
       const sold30 = velocity.get(p.id) || 0;
       const speed = movementSpeed(sold30);
       if (filter === "low" && p.quantity > p.reorderLevel) return false;
+      // STEP 37d-5b: stock filters are about products this branch carries
+      if ((filter === "low" || filter === "out" || filter === "healthy") && p.carried === false) return false;
+      if (filter === "out" && p.quantity > 0) return false;
+      if (filter === "healthy" && !(p.quantity > p.reorderLevel && hasExpiry(p) && daysUntil(p.expiry) > HEALTHY_DAYS)) return false;
       if (filter === "controlled" && !p.controlled) return false;
       // STEP 18: helps pharmacies fill in manufacturers on older products.
       if (filter === "nomanufacturer" && (p.manufacturer || "").trim()) return false;
@@ -360,7 +390,7 @@ export default function Inventory() {
       if (cat !== "all" && p.category !== cat) return false;
       if (supFilter !== "all" && p.supplierId !== supFilter && p.supplier !== supFilter) return false;
       if (expFilter !== "all" && t !== expFilter) return false;
-      if (moveFilter !== "all" && speed !== moveFilter) return false;
+      if (moveFilter !== "all" && (speed !== moveFilter || p.carried === false)) return false; // STEP 37d-5b: + not in this branch
       const term = q.trim().toLowerCase();
       if (!term) return true;
       return p.name.toLowerCase().includes(term)
@@ -384,7 +414,7 @@ export default function Inventory() {
       if (av > bv) return 1 * dir;
       return 0;
     });
-  }, [products, q, cat, filter, supFilter, expFilter, moveFilter, velocity, sortKey, sortDir, showArchived, isExpiryFilter]);
+  }, [shown, q, cat, filter, supFilter, expFilter, moveFilter, velocity, sortKey, sortDir, showArchived, isExpiryFilter]);
 
   const PAGE_SIZE = 50;
   const [page, setPage] = useState(1);
@@ -394,14 +424,20 @@ export default function Inventory() {
     () => list.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
     [list, safePage]
   );
-  useEffect(() => { setPage(1); }, [q, cat, filter, supFilter, expFilter, moveFilter, showArchived]);
+  useEffect(() => { setPage(1); }, [q, cat, filter, supFilter, expFilter, moveFilter, showArchived, showAll]);
+  // STEP 37d-5b: another branch chosen at the top: back to that branch's own list
+  useEffect(() => { setShowAll(false); }, [stockBranch?.id]);
 
   const openNew = () => {
+    setBranchPriceText(""); setBranchPriceWas(null); // STEP 37d-5b
     setEditing(null); setNewBatchOf(null); setDraft(empty); setSelectedNeml(null); // STEP 37d-2b: + setNewBatchOf
     setNemlResults([]); setNemlOpen(false); setNewCat(""); // STEP 25d
     setOpen(true);
   };
-  const openEdit = (p: Product) => {
+  const openEdit = (shownP: Product) => {
+    const p = forEdit(shownP); // STEP 37d-5b: the product's own price in the form; the branch's below it
+    setBranchPriceWas(shownP.sharedPrice !== undefined ? shownP.sellingPrice : null);
+    setBranchPriceText(shownP.sharedPrice !== undefined ? String(shownP.sellingPrice) : "");
     setEditing(p); setNewBatchOf(null); setDraft({ ...p, itemType: p.itemType || "pharmaceutical" }); // STEP 37d-2b: + setNewBatchOf
     setSelectedNeml(null); setNemlResults([]); setNemlOpen(false); setNewCat(""); // STEP 25d
     setOpen(true);
@@ -418,7 +454,7 @@ export default function Inventory() {
     setDraft({
       ...empty,
       name: p.name, generic: p.generic, nafdac: p.nafdac, packSize: p.packSize,
-      costPrice: p.costPrice ?? empty.costPrice, sellingPrice: p.sellingPrice,
+      costPrice: p.costPrice ?? empty.costPrice, sellingPrice: p.sharedPrice ?? p.sellingPrice, // STEP 37d-5b: the product's own price
       supplier: p.supplier, supplierId: p.supplierId, category: p.category, description: p.description,
       controlled: p.controlled, barcode: p.barcode, nemlDrugId: p.nemlDrugId, itemType: p.itemType || "pharmaceutical",
       manufacturer: p.manufacturer || "", countryOfSource: p.countryOfSource || "",
@@ -443,13 +479,26 @@ export default function Inventory() {
     }
     if (!editing) {
       store.addProduct(stockLocked ? { ...final, quantity: 0 } : final, stockBranch?.id ?? null);
-      toast.success(stockLocked ? "Product added with no stock. Choose a branch at the top to receive its stock."
+      // STEP 37d-5b: a new product goes into one branch's list (with "All branches": the Main branch's)
+      toast.success(stockLocked ? "Product added to the Main branch's list with no stock. Choose a branch at the top to receive its stock."
         : newBatchOf ? `New batch added${branch.multi && stockBranch ? ` in ${stockBranch.name}` : ""}` // STEP 37d-2b
-        : branch.multi && stockBranch ? `Product added — its stock is in ${stockBranch.name}` : "Product added");
+        : branch.multi && stockBranch ? `Product added to ${stockBranch.name}'s list` : "Product added");
       setNewBatchOf(null);
       setOpen(false);
       setDupWarn(null);
       return;
+    }
+    // STEP 37d-5b: the branch's own price (the Owner, not the Main branch); empty = the selling price
+    let priceChange: { value: number | null } | null = null;
+    if (canPrice && stockBranch) {
+      const t = branchPriceText.trim().replace(/[₦,\s]/g, "");
+      const v = t === "" ? null : Number(t);
+      if (v !== null && (!Number.isFinite(v) || v < 0 || v > 100_000_000)) {
+        toast.error(`The ${stockBranch.name} price must be a number between 0 and 100,000,000, or empty to use the selling price.`, { duration: 8000 });
+        return;
+      }
+      const next = v === null ? null : Math.round(v * 100) / 100;
+      if (next !== branchPriceWas) priceChange = { value: next };
     }
     const own: Record<string, unknown> = {};
     const after = final as Record<string, unknown>;
@@ -486,12 +535,23 @@ export default function Inventory() {
           // the form), so pressing Save again compares with the stock as it is now
           await store.refreshNow();
           const fresh = store.branchProduct(editing.id);
-          if (fresh) setEditing(fresh);
+          if (fresh) setEditing(forEdit(fresh)); // STEP 37d-5b: the product's own price, as in the form
           return;
         }
       }
       if (Object.keys(own).length > 0) store.updateProduct(editing.id, own as Partial<Product>);
-      toast.success(change || Object.keys(own).length > 0 ? "Product updated" : "Nothing changed");
+      // STEP 37d-5b: the branch price last. If it is refused, the other changes are
+      // already saved, so the form closes and says so (opening it again shows the state).
+      if (priceChange && stockBranch) {
+        const r = await store.setBranchPrice(stockBranch.id, editing.id, priceChange.value);
+        if (!r.ok) {
+          toast.error(`${change || Object.keys(own).length > 0 ? "The other changes were saved, but the" : "The"} ${stockBranch.name} price was not saved: ${r.error}`, { duration: 10000 });
+          setOpen(false);
+          setDupWarn(null);
+          return;
+        }
+      }
+      toast.success(change || Object.keys(own).length > 0 || priceChange ? "Product updated" : "Nothing changed");
       setOpen(false);
       setDupWarn(null);
     } finally {
@@ -518,7 +578,7 @@ export default function Inventory() {
         return;
       }
       // STEP 37d-2b: for a new batch, warn only when that batch number is already in the list
-      const dups = products.filter((p) => p.name.trim().toLowerCase() === name
+      const dups = allProducts.filter((p) => p.name.trim().toLowerCase() === name // STEP 37d-5b: the whole list, not just this branch's
         && (!newBatchOf || (batch !== "" && (p.batch || "").trim().toLowerCase() === batch)));
       if (dups.length > 0) { setDupWarn(dups); return; }
     }
@@ -540,10 +600,16 @@ export default function Inventory() {
 
   const onBarcodeSearch = (barcode: string) => {
     const scan = parseScan(barcode);
-    const match = products.find((p) => sameBarcode(p.barcode, scan));
+    const match = shown.find((p) => sameBarcode(p.barcode, scan));
+    // STEP 37d-5b: in the pharmacy's list but not in this branch's: show all products
+    const elsewhere = !match && listMode ? allProducts.find((p) => sameBarcode(p.barcode, scan)) : undefined;
     if (match) {
       setQ(match.name);
       toast.success(`Found: ${match.name}`);
+    } else if (elsewhere) {
+      setShowAll(true);
+      setQ(elsewhere.name);
+      toast.info(`${elsewhere.name} is not in ${stockBranch?.name}'s list: showing all products`);
     } else {
       setQ(scan.code);
       toast.info(`Barcode ${scan.code} — no exact match, showing search results`);
@@ -564,7 +630,7 @@ export default function Inventory() {
     if (!scan.code) return;
     const fmt = (d: string) => format(new Date(d), "dd MMM yyyy");
     const batchKnown = !!scan.batch && !scan.batchUncertain;
-    const matches = products
+    const matches = allProducts // STEP 37d-5b: the whole list (receiving puts it in this branch's list)
       .filter((p) => sameBarcode(p.barcode, scan) && p.active !== false)
       .sort((a, b) => (b.expiry || "").localeCompare(a.expiry || ""));
     if (matches.length === 0) {
@@ -618,7 +684,7 @@ export default function Inventory() {
 
   const exportCSV = () => {
     const headers = [...CSV_HEADERS]; // STEP 37d-2b: the same headings as the template
-    const rows = products.map((p) => headers.map((h) => JSON.stringify((p as any)[h] ?? "")).join(","));
+    const rows = shown.map((p) => headers.map((h) => JSON.stringify((p as any)[h] ?? "")).join(",")); // STEP 37d-5b: the list shown
     const csv = [headers.join(","), ...rows].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const a = document.createElement("a");
@@ -705,7 +771,7 @@ export default function Inventory() {
         else grouped.set(key, { ...row });
       }
 
-      const existingByKey = new Map(products.map((p) => [keyOf(p), p]));
+      const existingByKey = new Map(allProducts.map((p) => [keyOf(p), p])); // STEP 37d-5b: the whole list (restocking puts it in this branch's list)
       const toCreate: Omit<Product, "id">[] = [];
       const restock: { productId: string; qty: number }[] = []; // STEP 37d-2: sent in one change below
       let restockedQty = 0;
@@ -721,7 +787,7 @@ export default function Inventory() {
           }
         } else {
           toCreate.push(row);
-          if (products.some((p) => p.name.trim().toLowerCase() === row.name.trim().toLowerCase())) {
+          if (allProducts.some((p) => p.name.trim().toLowerCase() === row.name.trim().toLowerCase())) {
             newBatchCount++;
           }
         }
@@ -763,6 +829,23 @@ export default function Inventory() {
       setImporting(false);
     }
   };
+  // STEP 37d-5b: adds products from the pharmacy's list to this branch's list
+  // (with no stock), or takes products with none left off it
+  const changeList = async (add: string[], remove: string[], name?: string): Promise<boolean> => {
+    if (!stockBranch || listBusy) return false;
+    setListBusy(true);
+    const r = await store.setBranchProducts(stockBranch.id, add, remove);
+    setListBusy(false);
+    if (r.ok === false) { toast.error(`${stockBranch.name}'s list was not changed: ${r.error}`, { duration: 10000 }); return false; }
+    const n = add.length > 0 ? r.added : r.removed;
+    const what = name && n === 1 ? name : `${n} product${n === 1 ? "" : "s"}`;
+    toast.success(add.length > 0 ? `${what} added to ${stockBranch.name}'s list` : `${what} taken off ${stockBranch.name}'s list`);
+    return true;
+  };
+  // the products the bulk buttons act on: those in the list shown (every page)
+  const addable = listMode && showAll ? list.filter((p) => p.carried === false && p.active !== false).map((p) => p.id) : [];
+  const removable = listMode && !showAll && filter === "out" ? list.filter((p) => p.carried !== false && p.quantity === 0).map((p) => p.id) : [];
+
   // STEP 37d-2b: an empty file with the headings the import reads
   const downloadTemplate = () => {
     const blob = new Blob([CSV_HEADERS.join(",") + "\r\n"], { type: "text/csv" });
@@ -785,8 +868,8 @@ export default function Inventory() {
               {/* STEP 37d-3b (mobile check): one piece of text, so on a phone it wraps as a
                   sentence (the branch name used to stand apart in its own column) */}
               <span>{stockLocked
-                ? "All branches: stock figures are the totals of every branch. Choose a branch at the top to change stock."
-                : stockBranch ? <>Stock, reorder levels and shelf locations of <span className="font-medium text-foreground">{stockBranch.name}</span></> : null}</span>
+                ? "All branches: every product, with the stock of every branch added up. Choose a branch at the top to change stock."
+                : stockBranch ? <>Products, stock, prices and shelf locations of <span className="font-medium text-foreground">{stockBranch.name}</span>. Each branch has its own product list.{/* STEP 37d-5b */}</> : null}</span>
             </p>
           )}
           {!canEdit && ( /* STEP 34d */
@@ -826,7 +909,8 @@ export default function Inventory() {
       <Card className="flex flex-col shadow-card lg:min-h-0 lg:flex-1">
         <CardHeader className="shrink-0 px-4 pt-4 pb-3">
           <div className="flex flex-col gap-2">
-            <div className="flex items-center gap-2">
+            {/* STEP 37d-5b: flex-wrap: on a phone the All products button gets a line of its own */}
+            <div className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1">
                 <Search className="absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                 <Input placeholder="Search by name, generic, NAFDAC, batch, shelf location..." className="pl-8" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -834,6 +918,18 @@ export default function Inventory() {
               <Button variant="outline" size="icon" className="shrink-0" title="Scan barcode to search" onClick={() => setBarcodeSearchOpen(true)}>
                 <ScanLine className="h-4 w-4" />
               </Button>
+              {canEdit && listMode && ( /* STEP 37d-5b: the rest of the pharmacy's list, to add from (in the search row so it is seen on a phone too) */
+                <Button
+                  variant={showAll ? "default" : "outline"}
+                  className="w-full shrink-0 gap-1.5 px-3 sm:w-auto"
+                  aria-pressed={showAll}
+                  onClick={() => setShowAll((v) => !v)}
+                  title={showAll ? `Show only ${stockBranch?.name}'s products` : `All products: also show those ${stockBranch?.name} does not have, to add them to its list`}
+                >
+                  <ListPlus className="h-4 w-4" />
+                  All products
+                </Button>
+              )}
             </div>
             {/* FIX (layout density): previously a grid that wrapped onto a
                 second row on mid-width screens ("Show archived" ended up
@@ -880,7 +976,9 @@ export default function Inventory() {
                 <SelectTrigger className="w-[170px] shrink-0"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">All items</SelectItem>
+                  <SelectItem value="healthy">Healthy stock</SelectItem>{/* STEP 37d-5b */}
                   <SelectItem value="low">Low stock</SelectItem>
+                  <SelectItem value="out">Out of stock</SelectItem>{/* STEP 37d-5b */}
                   {/* STEP 23a: expiry filters match the Dashboard (stock > 0, incl. archived) */}
                   <SelectItem value="expired">Expired (in stock)</SelectItem>
                   <SelectItem value="exp30">Expiring ≤30 days</SelectItem>
@@ -907,6 +1005,30 @@ export default function Inventory() {
                 {showArchived ? "Archived" : "Archive"}
               </Button>
             </div>
+            {/* STEP 37d-5b: what the new filters count, and the list actions */}
+            {filter === "healthy" && (
+              <p className="text-[11px] text-muted-foreground">Healthy stock: above its reorder level, and its expiry date more than {HEALTHY_DAYS} days away. Products with no expiry date on file are not counted.</p>
+            )}
+            {filter === "out" && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                <span>Out of stock: none left{listMode && stockBranch ? ` in ${stockBranch.name}` : ""}.</span>
+                {canEdit && removable.length > 0 && (
+                  <Button variant="link" size="sm" className="h-auto px-0 text-[11px]" disabled={listBusy} onClick={() => setBulk({ kind: "remove", ids: removable })}>
+                    <ListMinus className="mr-1 h-3 w-3" />Take these {removable.length} off {stockBranch?.name}'s list
+                  </Button>
+                )}
+              </div>
+            )}
+            {listMode && showAll && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-dashed px-2 py-1.5 text-[11px] text-muted-foreground">
+                <span>All the pharmacy's products. Those marked <span className="font-medium text-foreground">Not in list</span> are not in {stockBranch?.name}'s list: add them, or receive stock for them (that adds them too). Press <span className="font-medium text-foreground">All products</span> again for {stockBranch?.name}'s own list.</span>
+                {canEdit && addable.length > 0 && (
+                  <Button variant="link" size="sm" className="h-auto px-0 text-[11px]" disabled={listBusy} onClick={() => setBulk({ kind: "add", ids: addable })}>
+                    <ListPlus className="mr-1 h-3 w-3" />Add the {addable.length} not in {stockBranch?.name} to its list
+                  </Button>
+                )}
+              </div>
+            )}
             {/* STEP 23a: explain the expiry-filter rule so the count is trusted */}
             {isExpiryFilter && (
               <p className="text-[11px] text-muted-foreground">
@@ -989,14 +1111,21 @@ export default function Inventory() {
               </TableHeader>
               <TableBody>
                 {list.length === 0 && (
-                  <TableRow><TableCell colSpan={canEdit ? 9 : 8} /* STEP 36f */ className="py-8 text-center text-sm text-muted-foreground">No products found</TableCell></TableRow>
+                  <TableRow><TableCell colSpan={canEdit ? 9 : 8} /* STEP 36f */ className="py-8 text-center text-sm text-muted-foreground">
+                    {listMode && !showAll && products.length === 0 && stockBranch /* STEP 37d-5b: a new branch starts empty */
+                      ? <span className="mx-auto block max-w-md whitespace-normal">{stockBranch.name} has no products yet. {canEdit
+                          ? <>Receive stock for it (Scan to receive or Import CSV), add a new product, or press <span className="font-medium text-foreground">All products</span> to add drugs from the pharmacy's list.</>
+                          : "The Owner or a Pharmacist adds them."}</span>
+                      : "No products found"}
+                  </TableCell></TableRow>
                 )}
                 {pageList.map((p) => {
                   // STEP 31g: a product without an expiry date has no tier and no day count
                   const known = hasExpiry(p);
                   const tier = known ? expiryTier(p.expiry) : null;
                   const days = known ? daysUntil(p.expiry) : 0;
-                  const low = p.quantity <= p.reorderLevel;
+                  const notHere = p.carried === false; // STEP 37d-5b: not in this branch's list ("All products")
+                  const low = !notHere && p.quantity <= p.reorderLevel;
                   const sold30 = velocity.get(p.id) || 0;
                   const speed = movementSpeed(sold30);
                   const tierLabel = !tier ? "No expiry" : tier === "red" ? (days < 0 ? "Expired" : "Critical") : tier === "yellow" ? "Warning" : "Safe";
@@ -1011,7 +1140,7 @@ export default function Inventory() {
                   // validated against a designated secure-storage setting),
                   // just a visible prompt to fill it in for exactly the
                   // products where it matters most.
-                  const controlledMissingLocation = !!p.controlled && !shelfLoc;
+                  const controlledMissingLocation = !!p.controlled && !shelfLoc && p.carried !== false; // STEP 37d-5b: not for a product this branch does not carry
                   return (
                     <TableRow key={p.id} className={cn(low && "bg-destructive/5 hover:bg-destructive/10", p.controlled && "border-l-4 border-l-destructive")}>
                       <TableCell className="pl-4 py-3.5">
@@ -1043,6 +1172,12 @@ export default function Inventory() {
                               title="Controlled drug with no shelf location recorded — consider recording where this is securely stored"
                             >
                               <MapPin className="h-2.5 w-2.5" /> No location
+                            </span>
+                          )}
+                          {notHere && ( /* STEP 37d-5b */
+                            <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-dashed border-muted-foreground/50 px-1 py-0 text-[10px] font-medium text-muted-foreground"
+                              title={`Not in ${stockBranch?.name}'s list`}>
+                              Not in list
                             </span>
                           )}
                           {/* STEP 23a: label archived rows (they appear in the expiry filters) */}
@@ -1088,7 +1223,8 @@ export default function Inventory() {
                           stacked under the number and right-aligned with it. */}
                       {/* STEP 36f: the reorder level is shown under the stock number instead
                           of in its own column; the "Low" tag moved next to the number */}
-                      <TableCell className="px-3 py-3.5 text-right" title={`Reorder level: ${p.reorderLevel}`}>
+                      <TableCell className="px-3 py-3.5 text-right" title={notHere ? `Not in ${stockBranch?.name}'s list` : `Reorder level: ${p.reorderLevel}`}>
+                        {notHere ? <span className="text-muted-foreground">—</span> : /* STEP 37d-5b */
                         <div className="flex flex-col items-end leading-tight">
                           <span className="inline-flex items-baseline gap-1">
                             {low && <span className="text-[10px] font-medium uppercase text-destructive">Low</span>}
@@ -1097,14 +1233,21 @@ export default function Inventory() {
                           <span className="mt-0.5 max-w-full truncate text-[10px] tabular-nums text-muted-foreground">
                             reorder {p.reorderLevel}
                           </span>
-                        </div>
+                        </div>}
                       </TableCell>
                       <TableCell className="px-3 py-3.5">
+                        {notHere ? <span className="text-muted-foreground">—</span> : <>{/* STEP 37d-5b */}
                         <Badge variant="outline" className={cn("whitespace-nowrap", movementBadgeClass(speed))}>{speed}</Badge>
                         <div className="text-[10px] text-muted-foreground mt-1">{sold30}/30d</div>
+                        </>}
                       </TableCell>
                       <TableCell className="px-3 py-3.5 text-right text-xs tabular-nums">{p.costPrice != null ? NGN(p.costPrice) : <span className="text-muted-foreground">—</span>}</TableCell>
-                      <TableCell className="px-3 py-3.5 text-right font-medium tabular-nums">{NGN(p.sellingPrice)}</TableCell>
+                      <TableCell className="px-3 py-3.5 text-right font-medium tabular-nums">
+                        {NGN(p.sellingPrice)}
+                        {p.sharedPrice !== undefined && ( /* STEP 37d-5b: this branch's own price */
+                          <div className="truncate text-[10px] font-normal text-primary" title={`${stockBranch?.name}'s own price. Other branches: ${NGN(p.sharedPrice)} unless they have their own`}>branch price</div>
+                        )}
+                      </TableCell>
                       <TableCell className="px-3 py-3.5 text-xs truncate" title={p.supplier}>{p.supplier || <span className="text-muted-foreground/50">—</span>}</TableCell>
                       {canEdit && ( /* STEP 34d: Restore, Receive stock, Edit, Delete */
                       <TableCell className="px-3 py-3.5 text-right">
@@ -1116,11 +1259,17 @@ export default function Inventory() {
                               title="Restore to Inventory"
                               onClick={() => { store.restoreProduct(p.id); toast.success("Product restored"); }}
                             >Restore</Button>
+                          ) : notHere ? ( /* STEP 37d-5b: add to this branch's list, or receive (that adds it too) */
+                            <>
+                              <Button size="icon" variant="ghost" title={`Add to ${stockBranch?.name}'s list`} disabled={listBusy} onClick={() => { void changeList([p.id], [], p.name); }}><ListPlus className="h-4 w-4 text-primary" /></Button>
+                              <Button size="icon" variant="ghost" title={`Receive stock into ${stockBranch?.name}`} onClick={() => { setReceiveFor(p); setReceiveQty(p.reorderQuantity || 0); }}><PackagePlus className="h-4 w-4" /></Button>
+                              <Button size="icon" variant="ghost" title="Edit" onClick={() => openEdit(p)}><Pencil className="h-4 w-4" /></Button>
+                            </>
                           ) : (
                             <>
                               <Button size="icon" variant="ghost" title={stockLocked ? "Choose a branch at the top to receive stock" : "Receive stock"} disabled={stockLocked /* STEP 37d-2 */} onClick={() => { setReceiveFor(p); setReceiveQty(p.reorderQuantity || 0); }}><PackagePlus className="h-4 w-4" /></Button>
                               <Button size="icon" variant="ghost" title="Edit" onClick={() => openEdit(p)}><Pencil className="h-4 w-4" /></Button>
-                              <Button size="icon" variant="ghost" title="Delete" onClick={() => setConfirmDelete(p)}><Trash2 className="h-4 w-4 text-destructive" /></Button>
+                              <Button size="icon" variant="ghost" title={listMode ? "Take off this branch's list, or delete" : "Delete"} onClick={() => setConfirmDelete(p)}><Trash2 className="h-4 w-4 text-destructive" /></Button>
                             </>
                           )}
                         </div>
@@ -1173,6 +1322,9 @@ export default function Inventory() {
             <p className="-mt-2 mb-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
               The drug's details are copied from the existing entry (batch {newBatchOf.batch || "—"}, expiry {hasExpiry(newBatchOf) ? format(new Date(newBatchOf.expiry), "dd MMM yyyy") : "none"}).
               Enter the <span className="font-medium text-foreground">new batch number, expiry date and quantity received</span>, and check the prices.
+              {newBatchOf.sharedPrice !== undefined && stockBranch && ( /* STEP 37d-5b */
+                <> In {stockBranch.name} the existing entry sells at its own price ({NGN(newBatchOf.sellingPrice)}). The new batch starts at the selling price below; {user?.memberRole === "Owner" ? <>to give it {stockBranch.name}'s price too, use Edit after adding it.</> : "the Owner can give it this branch's price."}</>
+              )}
             </p>
           )}
 
@@ -1369,12 +1521,13 @@ export default function Inventory() {
             </div>
             {/* STEP 37d-2: these figures are the chosen branch's (locked with "All branches") */}
             {branch.multi && (
-              <p className="col-span-2 flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground">
-                <Building2 className="h-3.5 w-3.5 shrink-0" />
-                {stockLocked
+              <p className="col-span-2 flex items-start gap-1.5 rounded-md border bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground">
+                <Building2 className="mt-px h-3.5 w-3.5 shrink-0" />
+                {/* STEP 37d-5b (phone check): one piece of text, so it wraps as a sentence */}
+                <span>{stockLocked
                   ? (editing ? "Stock, reorder levels, shelf location and last restocked are per branch: choose a branch at the top to change them. Other details apply to every branch."
                              : "With \"All branches\" the product is added with no stock. Choose a branch at the top to add it with stock there.")
-                  : <>Stock, reorder levels, shelf location and last restocked below are for <span className="font-medium text-foreground">{stockBranch?.name}</span>. Other details apply to every branch.</>}
+                  : <>Stock, reorder levels, shelf location and last restocked below are for <span className="font-medium text-foreground">{stockBranch?.name}</span>. Other details, including the selling price, apply to every branch{canPrice && editing ? <>; {stockBranch?.name} can have its own price (below the selling price)</> : null}.{/* STEP 37d-5b */}</>}</span>
               </p>
             )}
             <Field label="Quantity in stock" type="number" v={String(stockLocked && !editing ? 0 : draft.quantity)} on={(v) => setDraft({ ...draft, quantity: +v })} locked={stockLocked} />
@@ -1382,6 +1535,20 @@ export default function Inventory() {
             <Field label="Reorder Quantity" type="number" v={String(draft.reorderQuantity)} on={(v) => setDraft({ ...draft, reorderQuantity: +v })} locked={stockLocked && !!editing} />
             <Field label="Cost price (₦)" type="number" v={draft.costPrice != null ? String(draft.costPrice) : ""} on={(v) => setDraft({ ...draft, costPrice: +v })} disabled={draft.costPrice == null} />
             <Field label="Selling price (₦)" type="number" v={String(draft.sellingPrice)} on={(v) => setDraft({ ...draft, sellingPrice: +v })} />
+            {/* STEP 37d-5b: this branch's own price (the Owner, not the Main branch). Empty = the selling price. */}
+            {editing && canPrice && stockBranch && (
+              <div>
+                <Label>Price in {stockBranch.name} (₦)</Label>
+                <Input type="number" min={0} value={branchPriceText} placeholder={`Same: ${NGN(Number(draft.sellingPrice) || 0)}`}
+                  onChange={(e) => setBranchPriceText(e.target.value)} />
+                <p className="mt-0.5 text-[11px] text-muted-foreground">Only {stockBranch.name} sells at this price. Leave empty to use the selling price.</p>
+              </div>
+            )}
+            {editing && !canPrice && listMode && stockBranch && branchPriceWas !== null && (
+              <p className="col-span-2 rounded-md border bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground">
+                {stockBranch.name} sells this at <span className="font-medium text-foreground">{NGN(branchPriceWas)}</span>, its own price set by the Owner.
+              </p>
+            )}
             <div>
               <Label>Supplier</Label>
               <Select value={draft.supplierId || ""} onValueChange={(v) => setDraft({ ...draft, supplierId: v })}>
@@ -1561,6 +1728,9 @@ export default function Inventory() {
             {branch.multi && stockBranch && ( /* STEP 37d-2 */
               <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Building2 className="h-3.5 w-3.5" />Into <span className="font-medium text-foreground">{stockBranch.name}</span></p>
             )}
+            {receiveFor?.carried === false && stockBranch && ( /* STEP 37d-5b */
+              <p className="text-xs text-muted-foreground">Not in {stockBranch.name}'s list yet: receiving adds it.</p>
+            )}
             {/* STEP 37d-2b: Receive stock adds to THIS batch only */}
             <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs">
               <div>Batch <span className="font-medium">{receiveFor?.batch || "—"}</span> · Expiry <span className="font-medium">{receiveFor && hasExpiry(receiveFor) ? format(new Date(receiveFor.expiry), "dd MMM yyyy") : "none"}</span></div>
@@ -1594,16 +1764,29 @@ export default function Inventory() {
       <AlertDialog open={!!confirmDelete} onOpenChange={(o) => !o && !deletingId && setConfirmDelete(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete this product?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Delete <span className="font-semibold">{confirmDelete?.name}</span> (Batch {confirmDelete?.batch || "—" /* STEP 31g */})?
-              {" "}If it has no sales or dispense history it's removed permanently. If it does, it's archived instead —
-              hidden from Inventory but kept for your records, since sales and Poisons Register entries can't
-              reference a deleted product.
+            <AlertDialogTitle>{listMode ? `Take off ${stockBranch?.name}'s list, or delete?` : "Delete this product?"}</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2">
+                {/* STEP 37d-5b: with several branches, usually only this branch should stop carrying it */}
+                {listMode && confirmDelete && (
+                  <p className="rounded-md border bg-muted/30 px-2 py-1.5 text-xs">
+                    {confirmDelete.quantity === 0
+                      ? <><span className="font-medium text-foreground">Take off {stockBranch?.name}'s list</span> stops showing it here only. Other branches and the pharmacy's list keep it, and receiving it here again adds it back.</>
+                      : <>To take it off {stockBranch?.name}'s list only, its stock here must be 0 first ({confirmDelete.quantity} left).</>}
+                  </p>
+                )}
+                <p>
+                  Delete <span className="font-semibold">{confirmDelete?.name}</span> (Batch {confirmDelete?.batch || "—" /* STEP 31g */}){listMode ? " from every branch" : ""}?
+                  {" "}If it has no sales or dispense history it's removed permanently. If it does, it's archived instead —
+                  hidden from Inventory but kept for your records, since sales and Poisons Register entries can't
+                  reference a deleted product.
+                </p>
+              </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={!!deletingId}>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={!!deletingId || listBusy}>Cancel</AlertDialogCancel>
+
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               disabled={!!deletingId}
@@ -1624,7 +1807,34 @@ export default function Inventory() {
                 }
                 setConfirmDelete(null);
               }}
-            >{deletingId ? "Deleting..." : "Delete"}</AlertDialogAction>
+            >{deletingId ? "Deleting..." : listMode ? "Delete everywhere" : "Delete"}</AlertDialogAction>
+            {listMode && confirmDelete && confirmDelete.quantity === 0 && ( /* STEP 37d-5b: the usual choice in a branch, so the main button */
+              <Button disabled={!!deletingId || listBusy}
+                onClick={async () => { const t = confirmDelete; if (await changeList([], [t.id], t.name)) setConfirmDelete(null); }}>
+                <ListMinus className="mr-2 h-4 w-4" />{listBusy ? "Saving…" : `Take off ${stockBranch?.name}'s list`}
+              </Button>
+            )}
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* STEP 37d-5b: adding many products to a branch's list, or taking many off it */}
+      <AlertDialog open={!!bulk} onOpenChange={(o) => !o && !listBusy && setBulk(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{bulk?.kind === "add" ? `Add ${bulk.ids.length} product${bulk.ids.length === 1 ? "" : "s"} to ${stockBranch?.name}'s list?` : `Take ${bulk?.ids.length} product${bulk?.ids.length === 1 ? "" : "s"} off ${stockBranch?.name}'s list?`}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {bulk?.kind === "add"
+                ? `They are added with no stock, so they show as out of stock until you receive them. Every product in the list shown is added (all pages), so narrow it with the search or the filters first if you want fewer.`
+                : `They have no stock in ${stockBranch?.name}. They stay in the pharmacy's list and in other branches, and receiving one here again adds it back.`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={listBusy}>Cancel</AlertDialogCancel>
+            <Button disabled={listBusy} onClick={async () => {
+              const b = bulk; if (!b) return;
+              if (await changeList(b.kind === "add" ? b.ids : [], b.kind === "remove" ? b.ids : [])) setBulk(null);
+            }}>{listBusy ? "Saving…" : bulk?.kind === "add" ? "Add to the list" : "Take off the list"}</Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -1641,7 +1851,8 @@ export default function Inventory() {
                     <div key={p.id} className="flex flex-wrap gap-x-3">
                       <span>Batch: <span className="font-medium">{p.batch || "—"}</span></span>
                       <span>Expiry: <span className="font-medium">{p.expiry || "—"}</span></span>
-                      <span>Stock: <span className="font-medium">{p.quantity}</span></span>
+                      <span>Stock: <span className="font-medium">{p.carried === false ? "—" : p.quantity}</span></span>
+                      {p.carried === false && <span className="font-medium">not in {stockBranch?.name}'s list</span>/* STEP 37d-5b */}
                       {/* STEP 37d-2b */}
                       {(draft.batch || "").trim() !== "" && (p.batch || "").trim().toLowerCase() === (draft.batch || "").trim().toLowerCase() && (
                         <span className="font-medium text-warning">same batch number</span>
@@ -1650,7 +1861,7 @@ export default function Inventory() {
                   ))}
                 </div>
                 {/* STEP 37d-2b: which way to go depends on the batch and expiry */}
-                <p className="text-xs"><span className="font-medium">Same batch and expiry?</span> Go back and use <span className="font-medium">Receive stock</span> on that entry.</p>
+                <p className="text-xs"><span className="font-medium">Same batch and expiry?</span> Go back and use <span className="font-medium">Receive stock</span> on that entry{dupWarn?.some((p) => p.carried === false) ? <> (press <span className="font-medium">All products</span> to see it: receiving adds it to {stockBranch?.name}'s list)</> : null}.{/* STEP 37d-5b */}</p>
                 <p className="text-xs"><span className="font-medium">A new batch or a different expiry?</span> Choose <span className="font-medium">Add anyway</span>: it becomes its own entry with its own expiry, so expiry alerts stay right.</p>
               </div>
             </AlertDialogDescription>
