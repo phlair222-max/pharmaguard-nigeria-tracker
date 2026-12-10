@@ -116,6 +116,7 @@ export type PlanConfig = {
   canAuditTrail: boolean;
   canApiAccess: boolean;
   canDisposalReport: boolean;
+  maxBranches: number; // STEP 37d-4: open branches the plan allows, the Main branch included (-1 = no limit)
 };
 
 export type ControlledDispense = {
@@ -392,6 +393,22 @@ function withTimeout<T>(promise: PromiseLike<T>, ms: number): Promise<T> {
   });
 }
 
+// STEP 37d-4: a branch's details as the Owner types them (Settings → Branches)
+export type BranchDetails = { name: string; address?: string; phone?: string; premiseLicense?: string };
+// STEP 37d-4: runs one branch change. With no answer from the server it is not
+// known whether the change was made, so the branches are read again and the
+// Owner is asked to check the list before trying again (never to repeat it blindly).
+async function branchCall<T extends { ok: boolean }>(fn: () => Promise<T | { ok: false; error: string }>, done: string): Promise<T | { ok: false; error: string }> {
+  try {
+    return await fn();
+  } catch (e: any) {
+    if (isNetworkErrorMessage(e?.message)) {
+      void store.reloadBranches().catch(() => {});
+      return { ok: false, error: `No answer from the server (slow or no connection), so it is not known whether the change was ${done}. Wait a moment, check the list, and try again only if it is not there.` };
+    }
+    return { ok: false, error: e?.message || "The change was not saved" };
+  }
+}
 function isNetworkErrorMessage(msg: string | undefined | null): boolean {
   if (!msg) return true;
   return /fetch|network|timed out|timeout|offline|ENOTFOUND|Failed to fetch/i.test(msg);
@@ -808,6 +825,59 @@ export const store = {
     persist();
   },
 
+  // STEP 37d-4: managing branches (the Owner, in Settings → Branches and Team).
+  // The database checks who is asking and the plan's branch limit, and records
+  // every change in the Audit Trail. After a change the branches are read
+  // again, so the branch picker and every page show it at once.
+  async reloadBranches(): Promise<boolean> {
+    const org = db.user?.organizationId;
+    if (!org) return false;
+    const d = await fetchBranchData(org);
+    if (!d) return false;
+    applyBranchData(d);
+    persist();
+    return true;
+  },
+  async createBranch(b: BranchDetails): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+    return branchCall(async () => {
+      const { data, error } = await (supabase.rpc as any)("create_branch", {
+        p_name: b.name.trim(), p_address: b.address?.trim() || null, p_phone: b.phone?.trim() || null, p_premise_license: b.premiseLicense?.trim() || null,
+      });
+      if (error) return { ok: false, error: error.message || "The branch was not added" };
+      await this.reloadBranches();
+      return { ok: true, id: String(data) };
+    }, "added");
+  },
+  async updateBranch(id: string, b: BranchDetails): Promise<{ ok: true } | { ok: false; error: string }> {
+    return branchCall(async () => {
+      const { error } = await (supabase.rpc as any)("update_branch", {
+        p_branch_id: id, p_name: b.name.trim(), p_address: b.address?.trim() || null, p_phone: b.phone?.trim() || null, p_premise_license: b.premiseLicense?.trim() || null,
+      });
+      if (error) return { ok: false, error: error.message || "The branch details were not saved" };
+      // the Main branch's address, phone and licence are the pharmacy's (the database changed both)
+      if (db.branches.find((x) => x.id === id)?.isMain) {
+        db.settings = { ...db.settings, address: b.address?.trim() || "", phone: b.phone?.trim() || "", premiseLicense: b.premiseLicense?.trim() || "" };
+      }
+      await this.reloadBranches();
+      return { ok: true };
+    }, "saved");
+  },
+  async setBranchStatus(id: string, status: "open" | "closed"): Promise<{ ok: true } | { ok: false; error: string }> {
+    return branchCall(async () => {
+      const { error } = await (supabase.rpc as any)("set_branch_status", { p_branch_id: id, p_status: status });
+      if (error) return { ok: false, error: error.message || (status === "closed" ? "The branch was not closed" : "The branch was not reopened") };
+      await this.reloadBranches();
+      return { ok: true };
+    }, status === "closed" ? "closed" : "reopened");
+  },
+  async setStaffBranches(membershipId: string, branchIds: string[]): Promise<{ ok: true } | { ok: false; error: string }> {
+    return branchCall(async () => {
+      const { error } = await (supabase.rpc as any)("set_staff_branches", { p_membership_id: membershipId, p_branch_ids: branchIds });
+      if (error) return { ok: false, error: error.message || "The staff member's branches were not saved" };
+      return { ok: true };
+    }, "saved");
+  },
+
   async recordSale(sale: Omit<Sale, "id" | "createdAt" | "syncStatus">): Promise<
     | { ok: true; sale: Sale; offline: boolean }
     | { ok: false; error?: string }
@@ -980,6 +1050,14 @@ export const store = {
   },
   updateSettings(p: Partial<PharmacySettings>) {
     db.settings = { ...db.settings, ...p };
+    // STEP 37d-4: the pharmacy's address, phone and PCN licence are the Main
+    // branch's (the database copies them to it); the copy on this device too
+    if (("address" in p || "phone" in p || "premiseLicense" in p) && db.branches.some((b) => b.isMain)) {
+      db.branches = db.branches.map((b) => b.isMain ? { ...b,
+        ...("address" in p ? { address: p.address || undefined } : {}),
+        ...("phone" in p ? { phone: p.phone || undefined } : {}),
+        ...("premiseLicense" in p ? { premiseLicense: p.premiseLicense || undefined } : {}) } : b);
+    }
     persist();
     void supabasePush.updateOrgSettings(p);
   },
@@ -1890,6 +1968,7 @@ function rowToPlan(p: any): PlanConfig {
     canAuditTrail: p.can_audit_trail,
     canApiAccess: p.can_api_access ?? false,
     canDisposalReport: p.can_disposal_report ?? false,
+    maxBranches: typeof p.max_branches === "number" ? p.max_branches : 1, // STEP 37d-4
   };
 }
 function rowToControlled(r: any): ControlledDispense {
@@ -2404,6 +2483,7 @@ export function usePlan() {
       : products.length >= 50,
     productLimit: effectivePlan?.maxProducts ?? 50,
     staffLimit:   effectivePlan?.maxStaff   ?? 1,
+    branchLimit:  effectivePlan?.maxBranches ?? 1, // STEP 37d-4: open branches allowed (-1 = no limit)
     billingStatus: user?.billingStatus ?? "active",
     gracePeriodStartedAt: user?.gracePeriodStartedAt ?? null,
     cancelAtPeriodEnd: user?.cancelAtPeriodEnd ?? false, // STEP 35e
