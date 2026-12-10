@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip as UITooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { useStore, salesVelocityMap, movementSpeed, usePlan, useBranchProducts, useBranchSales, useBranchScope } from "@/lib/store"; // STEP 37d-3b: + branch
+import { useStore, salesVelocityMap, movementSpeed, usePlan, useBranchProducts, useBranchSales, useBranchScope, productSellValue } from "@/lib/store"; // STEP 37d-3b: + branch; STEP 37d-5b: + productSellValue
 import { NGN, num, expiryTier, expiryBadgeClass, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format";
 import { TrendingUp, Receipt, Wallet, AlertTriangle, PackageX, CalendarClock, Boxes, Banknote, Activity, Info, Flame, User, X, FileText, Loader2, Printer, Building2 } from "lucide-react"; // STEP 37d-3b: + Building2
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, BarChart, Bar } from "recharts";
@@ -489,7 +489,7 @@ export default function Dashboard() {
   const archivedProductCount = products.length - activeProducts.length;
 
   const stockCostValue = activeProducts.reduce((a, p) => a + p.quantity * (p.costPrice ?? 0), 0);
-  const stockSellValue = activeProducts.reduce((a, p) => a + p.quantity * p.sellingPrice, 0);
+  const stockSellValue = activeProducts.reduce((a, p) => a + productSellValue(p), 0); // STEP 37d-5b: at each branch's price
 
   const lowStock = activeProducts.filter((p) => p.quantity <= p.reorderLevel);
   // EXPIRY ALERTS (Nov 2026) — one rule for every expiry alert on this page
