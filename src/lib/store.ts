@@ -79,6 +79,8 @@ export type AuditEntry = {
   target: string;
   detail?: string;
   at: string;
+  // STEP 37d-3b: the branch the entry is about (empty = the Main branch)
+  branchId?: string | null;
 };
 
 export type User = {
@@ -1922,7 +1924,8 @@ function mergeNewestById<T extends { id: string }>(current: T[], fromServer: T[]
 }
 
 function rowToAudit(r: any): AuditEntry {
-  return { id: r.id, user: r.username || "", action: r.action, target: r.target || "", detail: r.detail || undefined, at: r.at };
+  return { id: r.id, user: r.username || "", action: r.action, target: r.target || "", detail: r.detail || undefined, at: r.at,
+    branchId: r.branch_id ?? null }; // STEP 37d-3b
 }
 function rowToSettings(r: any): Partial<PharmacySettings> {
   return {
@@ -2305,6 +2308,62 @@ export function useBranchProducts(): Product[] {
   const selected = useStore((s) => s.selectedBranch);
   const loaded = useStore((s) => s.branchesLoaded);
   return useMemo(() => branchView(products, stock, loaded ? selected : ""), [products, stock, selected, loaded]);
+}
+
+// STEP 37d-3b: the records of the branch chosen at the top of the screen.
+// Sales, Poisons Register entries and audit entries with no branch (made
+// before branches) belong to the Main branch. "All branches" (the Owner), a
+// pharmacy with one open branch, or branches not loaded: every record, as
+// before (with one open branch the Owner still sees a closed branch's records).
+// The database itself gives Pharmacists and Cashiers only the records of the
+// branches they work in (Step 37d-3a); this only narrows what is shown.
+//   all         every record is shown
+//   current     the one branch shown (null when all)
+//   multi       the pharmacy has more than one open branch
+//   showBranch  lists show which branch each record is from (every record shown
+//               and the pharmacy has, or had, more than one branch)
+//   label       "All branches" or the branch's name ("" with one branch)
+//   premises    the name, address, phone and PCN premises licence to print:
+//               the branch's own when one branch of several is shown
+export type BranchPremises = { name: string; branchName: string; address: string; phone: string; premiseLicense: string };
+export function useBranchScope() {
+  const b = useBranch();
+  const settings = useStore((s) => s.settings);
+  return useMemo(() => {
+    const mainId = b.branches.find((x) => x.isMain)?.id ?? null;
+    const names = new Map(b.branches.map((x) => [x.id, x.name]));
+    const multi = b.loaded && b.multi;
+    const current = multi && !b.isAll ? b.current : null;
+    const all = !current;
+    const branchOf = (id?: string | null) => id || mainId;
+    const inScope = (id?: string | null) => all || branchOf(id) === current!.id;
+    const branchName = (id?: string | null) => names.get(branchOf(id) ?? "") ?? "";
+    const premises: BranchPremises = multi && current
+      ? { name: settings.name, branchName: current.name,
+          // the Main branch's details are the pharmacy's; another branch has its own (never the Main licence)
+          address: current.address || (current.isMain ? settings.address : "") || "",
+          phone: current.phone || (current.isMain ? settings.phone : "") || "",
+          premiseLicense: current.premiseLicense || (current.isMain ? settings.premiseLicense : "") || "" }
+      : { name: settings.name, branchName: multi ? "All branches" : "", address: settings.address || "",
+          phone: settings.phone || "", premiseLicense: settings.premiseLicense || "" };
+    return { all, current, multi, showBranch: all && b.loaded && b.branches.length > 1, label: multi ? (current ? current.name : "All branches") : "",
+      inScope, branchName, premises };
+  }, [b, settings]);
+}
+export function useBranchSales(): Sale[] {
+  const sales = useStore((s) => s.sales);
+  const { inScope } = useBranchScope();
+  return useMemo(() => sales.filter((x) => inScope(x.branchId)), [sales, inScope]);
+}
+export function useBranchDispenses(): ControlledDispense[] {
+  const list = useStore((s) => s.controlledDispense);
+  const { inScope } = useBranchScope();
+  return useMemo(() => list.filter((x) => inScope(x.branchId)), [list, inScope]);
+}
+export function useBranchAudit(): AuditEntry[] {
+  const list = useStore((s) => s.audit);
+  const { inScope } = useBranchScope();
+  return useMemo(() => list.filter((x) => inScope(x.branchId)), [list, inScope]);
 }
 
 export function usePlan() {
