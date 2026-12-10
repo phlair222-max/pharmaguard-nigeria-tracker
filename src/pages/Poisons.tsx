@@ -8,10 +8,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { store, useStore } from "@/lib/store";
+import { store, useStore, useBranchProducts, useBranchDispenses, useBranchSales, useBranchScope } from "@/lib/store"; // STEP 37d-3b: + branch
 import { NGN } from "@/lib/format";
 import { format } from "date-fns";
-import { ShieldAlert, ClipboardPlus, FileDown, ShieldCheck, PackagePlus, Lock, RefreshCw } from "lucide-react"; // STEP 36j: + RefreshCw
+import { ShieldAlert, ClipboardPlus, FileDown, ShieldCheck, PackagePlus, Lock, RefreshCw, Building2 } from "lucide-react"; // STEP 36j: + RefreshCw; STEP 37d-3b: + Building2
 import { toast } from "sonner";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -110,9 +110,17 @@ const pdfPerson = (s?: string | null) =>
 
 export default function Poisons() {
   const navigate = useNavigate();
-  const products = useStore((s) => s.products);
-  const dispenses = useStore((s) => s.controlledDispense);
-  const settings = useStore((s) => s.settings);
+  // STEP 37d-3b: each branch keeps its own Poisons Register. This page shows the
+  // register and the controlled stock of the branch chosen at the top of the
+  // screen, with that branch's premises and PCN licence; "All branches" (the
+  // Owner) shows every branch's entries with a Branch column, and the
+  // Inspection PDF is printed one branch at a time.
+  const products = useBranchProducts();
+  const dispenses = useBranchDispenses();
+  const scope = useBranchScope();
+  const prem = scope.premises;
+  const withBranch = scope.multi || scope.showBranch; // the pharmacy has (or had) several branches
+  const fileTag = scope.label ? "-" + scope.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") : "";
   const user = useStore((s) => s.user);
   // STEP 20e: adding a missing register entry is a pharmacist's job. The
   // database also refuses a Cashier's entry without a pharmacist PIN, so the
@@ -151,41 +159,50 @@ export default function Poisons() {
     const rows = [
       // STEP 31d: "Date" is the date of supply (time of sale when sent through
       // the API); "Recorded at" (new, last column) is when PharmaGuard recorded it.
-      ["Date","Drug","Batch","Qty","Amount","Patient","Phone","Prescriber","Reg No","Rx Ref","Cashier","Sale receipt","Authorized by","Recorded at"].join(","),
+      // STEP 37d-3b: + "Branch" (last column) when the pharmacy has several branches
+      ["Date","Drug","Batch","Qty","Amount","Patient","Phone","Prescriber","Reg No","Rx Ref","Cashier","Sale receipt","Authorized by","Recorded at", ...(withBranch ? ["Branch"] : [])].join(","),
       ...dispenses.map((d) => [
         lagosFormat(supplyTime(d), "yyyy-MM-dd HH:mm"), d.productName, d.batch, d.quantity, d.amount, // STEP 31b/31d
         d.patientName, d.patientPhone || "", d.prescriber, d.prescriberRegNo || "", d.prescriptionRef, d.cashier,
         saleText(d), // STEP 31d
         d.authorizedByName || "",
         lagosFormat(d.at, "yyyy-MM-dd HH:mm"), // STEP 31d
+        ...(withBranch ? [scope.branchName(d.branchId)] : []), // STEP 37d-3b
       ].map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")),
     ].join("\n");
     const blob = new Blob([rows], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `controlled-register-${format(lagosDate(new Date()), "yyyy-MM-dd")}.csv`;
+    a.download = `controlled-register${fileTag}-${format(lagosDate(new Date()), "yyyy-MM-dd")}.csv`; // STEP 37d-3b: + branch
     a.click();
   };
 
   const exportInspectionPdf = () => {
+    // STEP 37d-3b: the register is kept per branch (each its own premises and licence)
+    if (scope.multi && scope.all) {
+      toast.error("Each branch keeps its own Poisons Register. Choose the branch at the top of the screen first, then print its Inspection PDF.", { duration: 8000 });
+      return;
+    }
     // STEP 20f: landscape A4 (like the NAFDAC Disposal Inventory). The
     // dispensing log has 11 statutory columns; on an upright page long values
     // were split mid-word. Tested with 120 rows of long values: no splits.
     const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
     const pageW = doc.internal.pageSize.getWidth();
     const pageH = doc.internal.pageSize.getHeight();
+    const br = scope.current ? 5 : 0; // STEP 37d-3b: room for the branch's name
 
     doc.setFontSize(16); doc.setFont("helvetica", "bold");
-    doc.text(settings.name, pageW / 2, 16, { align: "center" });
+    doc.text(prem.name, pageW / 2, 16, { align: "center" });
     doc.setFontSize(9); doc.setFont("helvetica", "normal");
-    doc.text(settings.address || "", pageW / 2, 22, { align: "center" });
-    doc.text(`Tel: ${settings.phone || "—"}  ·  PCN Premise License: ${settings.premiseLicense || "—"}`, pageW / 2, 27, { align: "center" });
+    if (scope.current) { doc.setFont("helvetica", "bold"); doc.text(`Branch: ${prem.branchName}`, pageW / 2, 22, { align: "center" }); doc.setFont("helvetica", "normal"); }
+    doc.text(prem.address || "", pageW / 2, 22 + br, { align: "center" });
+    doc.text(`Tel: ${prem.phone || "—"}  ·  PCN Premise License: ${prem.premiseLicense || "—"}`, pageW / 2, 27 + br, { align: "center" });
 
     doc.setFontSize(13); doc.setFont("helvetica", "bold");
-    doc.text("POISONS REGISTER / CONTROLLED DRUGS LOG", pageW / 2, 36, { align: "center" });
+    doc.text("POISONS REGISTER / CONTROLLED DRUGS LOG", pageW / 2, 36 + br, { align: "center" });
     doc.setFontSize(8); doc.setFont("helvetica", "normal");
-    doc.text("Statutory record per Pharmacists Council of Nigeria (PCN) & NDLEA requirements", pageW / 2, 41, { align: "center" });
-    doc.text(`Generated: ${format(lagosDate(new Date()), "dd MMM yyyy HH:mm")} (Lagos time, WAT)  ·  Total entries: ${dispenses.length}  ·  Controlled SKUs: ${onHand.length}`, pageW / 2, 46, { align: "center" });
+    doc.text("Statutory record per Pharmacists Council of Nigeria (PCN) & NDLEA requirements", pageW / 2, 41 + br, { align: "center" });
+    doc.text(`Generated: ${format(lagosDate(new Date()), "dd MMM yyyy HH:mm")} (Lagos time, WAT)  ·  Total entries: ${dispenses.length}  ·  Controlled SKUs: ${onHand.length}`, pageW / 2, 46 + br, { align: "center" });
 
     // STEP 31c: the statutory dispensing log comes first (it is the register
     // itself), then the controlled stock on hand. Same two tables as before,
@@ -217,7 +234,7 @@ export default function Poisons() {
       pdfPerson(d.authorizedByName),
     ]);
 
-    let y = 54;
+    let y = 54 + br;
     doc.setFontSize(11); doc.setFont("helvetica", "bold");
     doc.text("1. Statutory dispensing log", 14, y); y += 2;
     autoTable(doc, {
@@ -269,9 +286,9 @@ export default function Poisons() {
     for (let i = 1; i <= pages; i++) {
       doc.setPage(i);
       doc.setFontSize(7); doc.setTextColor(120);
-      doc.text(`${settings.name} — Poisons Register — Page ${i} of ${pages}`, pageW / 2, pageH - 8, { align: "center" });
+      doc.text(`${prem.name}${scope.current ? ` (${prem.branchName})` : ""} — Poisons Register — Page ${i} of ${pages}`, pageW / 2, pageH - 8, { align: "center" });
     }
-    doc.save(`poisons-register-${format(lagosDate(new Date()), "yyyy-MM-dd")}.pdf`);
+    doc.save(`poisons-register${fileTag}-${format(lagosDate(new Date()), "yyyy-MM-dd")}.pdf`); // STEP 37d-3b: + branch
     toast.success("Inspection-ready PDF generated");
   };
 
@@ -292,7 +309,16 @@ export default function Poisons() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight md:text-3xl">Poisons / Controlled Register</h1>
             <p className="text-sm text-muted-foreground">Statutory record per Pharmacists Council of Nigeria & NDLEA requirements</p>
-            <p className="mt-1 text-xs text-muted-foreground">Premise: <span className="font-medium">{settings.name}</span> · License: {settings.premiseLicense || "—"}</p>
+            {/* STEP 37d-3b: the branch's premises and PCN licence; "All branches" lists every branch's entries */}
+            {scope.multi && scope.all ? (
+              <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Building2 className="h-3.5 w-3.5 shrink-0" /> All branches · each branch keeps its own register — choose one at the top to print its Inspection PDF
+              </p>
+            ) : (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Premise: <span className="font-medium">{prem.name}{scope.current ? ` — ${prem.branchName}` : ""}</span> · License: {prem.premiseLicense || "—"}
+              </p>
+            )}
           </div>
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center lg:shrink-0">
@@ -344,6 +370,7 @@ export default function Poisons() {
           <Table containerClassName={SCROLL_BOX}>
             <TableHeader><TableRow className="hover:bg-transparent">
               <TableHead className={`${TH} ${STICKY_TH}`}>Date</TableHead>
+              {scope.showBranch && <TableHead className={TH}>Branch</TableHead> /* STEP 37d-3b */}
               <TableHead className={TH}>Drug</TableHead>
               <TableHead className={TH}>Batch</TableHead>
               <TableHead className={`${TH} text-right`}>Qty</TableHead>
@@ -357,7 +384,7 @@ export default function Poisons() {
               <TableHead className={TH}>Status</TableHead>
             </TableRow></TableHeader>
             <TableBody>
-              {logEntries.length === 0 && <TableRow><TableCell colSpan={12} className="py-8 text-center text-sm text-muted-foreground">No controlled dispensings recorded yet</TableCell></TableRow>}
+              {logEntries.length === 0 && <TableRow><TableCell colSpan={12 + (scope.showBranch ? 1 : 0)} className="py-8 text-center text-sm text-muted-foreground">No controlled dispensings recorded yet</TableCell></TableRow>}
               {logEntries.map((d) => ( /* STEP 33b: all entries, or a Cashier's unsent ones */
                 <TableRow key={d.id} className="group hover:bg-muted">
                   <TableCell className={`${TD} ${STICKY_TD} whitespace-nowrap text-xs`}>
@@ -375,6 +402,7 @@ export default function Poisons() {
                       </div>
                     )}
                   </TableCell>
+                  {scope.showBranch && <TableCell className={`${TD} whitespace-nowrap text-xs`}>{scope.branchName(d.branchId)}</TableCell> /* STEP 37d-3b */}
                   {/* STEP 31f: plain red text instead of an oval around long names. */}
                   <TableCell className={`${TD} text-sm font-medium text-destructive`}><div className="min-w-[11rem] max-w-[16rem]">{d.productName}</div></TableCell>
                   <TableCell className={`${TD} whitespace-nowrap font-mono text-xs`}>{d.batch}</TableCell>
@@ -480,6 +508,7 @@ export default function Poisons() {
 type OpenLine = {
   key: string;
   saleId: string;
+  branchId: string | null; // STEP 37d-3b: the sale's branch (the entry goes in its register)
   createdAt: string;
   productId: string;
   name: string;
@@ -494,8 +523,10 @@ const UNLINKED_MATCH_MS = 10 * 60 * 1000;
 
 function DispenseDialog({ products }: { products: ReturnType<typeof useStore<any>> }) {
   const list = products as Array<{ id: string; name: string; batch: string; sellingPrice: number; quantity: number }>;
-  const sales = useStore((s) => s.sales);
-  const dispenses = useStore((s) => s.controlledDispense);
+  // STEP 37d-3b: the sales and entries of the branch shown ("All branches": every branch)
+  const sales = useBranchSales();
+  const dispenses = useBranchDispenses();
+  const scope = useBranchScope();
   const [open, setOpen] = useState(false);
   const [lineKey, setLineKey] = useState("");
   const [qty, setQty] = useState(1);
@@ -526,7 +557,7 @@ function DispenseDialog({ products }: { products: ReturnType<typeof useStore<any
           existing.sold += it.qty;
         } else {
           lines.set(key, {
-            key, saleId: s.id, createdAt: s.createdAt, productId: it.productId, name: it.name,
+            key, saleId: s.id, branchId: s.branchId ?? null, createdAt: s.createdAt, productId: it.productId, name: it.name,
             price: Number(it.price) || 0, sold: it.qty, recorded: 0, remaining: 0,
             salePending: s.syncStatus === "pending",
           });
@@ -598,6 +629,7 @@ function DispenseDialog({ products }: { products: ReturnType<typeof useStore<any
         productId: product.id, productName: product.name, batch: product.batch,
         quantity: qty, amount, patientName: patientName.trim(), patientPhone: patientPhone.trim(),
         prescriber: prescriber.trim(), prescriberRegNo: prescriberRegNo.trim(), prescriptionRef: prescriptionRef.trim(),
+        branchId: line.branchId, // STEP 37d-3b: the sale's branch (the database checks it too)
       });
 
       if (!result.ok) {
@@ -633,7 +665,7 @@ function DispenseDialog({ products }: { products: ReturnType<typeof useStore<any
         </p>
         {openLines.length === 0 ? (
           <div className="rounded-md border bg-muted/30 p-4 text-sm">
-            Every controlled sale from the last 90 days already has its register entry. Nothing is missing.
+            Every controlled sale from the last 90 days{scope.current && scope.multi ? ` in ${scope.current.name}` : ""} already has its register entry. Nothing is missing.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
@@ -644,7 +676,7 @@ function DispenseDialog({ products }: { products: ReturnType<typeof useStore<any
                 <SelectContent>
                   {openLines.map((l) => (
                     <SelectItem key={l.key} value={l.key}>
-                      {lagosFormat(l.createdAt, "dd MMM yyyy HH:mm") /* STEP 31b */} · #{receiptNo(l.saleId)} · {l.name} — {l.remaining} of {l.sold} without entry{l.salePending ? " (sale not synced yet)" : ""}
+                      {lagosFormat(l.createdAt, "dd MMM yyyy HH:mm") /* STEP 31b */} · #{receiptNo(l.saleId)}{scope.showBranch ? ` · ${scope.branchName(l.branchId)}` : "" /* STEP 37d-3b */} · {l.name} — {l.remaining} of {l.sold} without entry{l.salePending ? " (sale not synced yet)" : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>
