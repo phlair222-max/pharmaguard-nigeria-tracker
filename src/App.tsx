@@ -20,6 +20,7 @@ import SalesHistory from "@/pages/SalesHistory";
 import Settings from "@/pages/Settings";
 import Forecast from "@/pages/Forecast";
 import AdminDashboard from "@/pages/AdminDashboard";
+import Transfers from "@/pages/Transfers"; // STEP 37e-2
 import NotFound from "@/pages/NotFound";
 import { store } from "@/lib/store";
 import { supabase } from "@/integrations/supabase/client";
@@ -247,6 +248,7 @@ const App = () => (
               <Route path="/forecast" element={<RouteGuard page="forecast"><Forecast /></RouteGuard>} />
               <Route path="/audit" element={<RouteGuard page="audit"><Audit /></RouteGuard>} />
               <Route path="/poisons" element={<Poisons />} />
+              <Route path="/transfers" element={<RouteGuard page="transfers"><Transfers /></RouteGuard>} /> {/* STEP 37e-2 */}
               <Route path="/settings" element={<RouteGuard page="settings"><Settings /></RouteGuard>} />
               <Route path="/admin" element={<AdminDashboard />} />
             </Route>
