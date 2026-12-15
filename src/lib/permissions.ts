@@ -17,21 +17,25 @@ export type PageKey =
   | "forecast"
   | "poisons"
   | "audit"
-  | "settings";
+  | "settings"
+  | "transfers"; // STEP 37e-2: stock transfers between branches
 
 const ROLE_PAGE_ACCESS: Record<Role, PageKey[]> = {
   Owner: [
     "dashboard", "inventory", "pos", "salesHistory",
     "suppliers", "reports", "forecast", "poisons", "audit", "settings",
+    "transfers", // STEP 37e-2
   ],
   Pharmacist: [
     "dashboard", "inventory", "pos", "salesHistory",
     "reports", "forecast", "poisons", "settings",
+    "transfers", // STEP 37e-2: sends from and receives into the branches they work in
     // deliberately excluded: suppliers, audit
   ],
   Cashier: [
     "dashboard", "inventory", "pos", "salesHistory", "poisons",
     // Poisons Register stays visible — legally required for controlled-drug dispensing
+    // STEP 37e-2: no Transfers (only the Owner and Pharmacists send or receive stock)
   ],
 };
 
