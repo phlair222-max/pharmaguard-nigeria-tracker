@@ -140,14 +140,11 @@ export default function Settings() {
     setDraft((d) => ({ ...d, ownerPhoto: url }));
   };
 
-  const saveBranding = () => {
-    const payload = {
-      ...draft,
-      logo: draft.logo ?? "",
-      ownerPhoto: draft.ownerPhoto ?? "",
-    };
-    store.updateSettings(payload);
-    toast.success("Branding saved");
+  // STEP 37d-5c: the details, the logo and the pharmacist-in-charge are on one
+  // tab and saved together (an emptied logo or photo is saved as removed)
+  const saveDetails = () => {
+    store.updateSettings({ ...draft, logo: draft.logo ?? "", ownerPhoto: draft.ownerPhoto ?? "" });
+    toast.success("Pharmacy details saved");
   };
 
   const savePrefs = () => {
@@ -163,13 +160,12 @@ export default function Settings() {
     <div className="space-y-4">
       <div>
         <h1 className="text-2xl font-bold tracking-tight md:text-3xl">Pharmacy Settings</h1>
-        <p className="text-sm text-muted-foreground">Manage pharmacy details, branding, security and compliance preferences</p>
+        <p className="text-sm text-muted-foreground">Manage pharmacy details and logo, security and compliance preferences</p>
       </div>
 
       <Tabs value={tab} onValueChange={setTab} /* STEP 37d-4: was defaultValue */>
         <TabsList className="flex flex-wrap h-auto">
           <TabsTrigger value="details"><Building2 className="mr-1.5 h-4 w-4" />Pharmacy Details</TabsTrigger>
-          <TabsTrigger value="branding"><ImageIcon className="mr-1.5 h-4 w-4" />Branding & Logo</TabsTrigger>
           <TabsTrigger value="security"><Shield className="mr-1.5 h-4 w-4" />Security & Account</TabsTrigger>
           <TabsTrigger value="compliance"><FileCheck2 className="mr-1.5 h-4 w-4" />Reports & Compliance</TabsTrigger>
           {isOwnerOrLegacyAdmin && (
@@ -186,89 +182,87 @@ export default function Settings() {
           )}
         </TabsList>
 
+        {/* STEP 37d-5c: "Branding & Logo" merged into Pharmacy Details: one tab, one Save */}
         <TabsContent value="details">
-          <Card className="shadow-card">
-            <CardContent className="space-y-3 p-4">
-              <div className="flex items-center gap-2 pb-2 text-sm font-medium"><Building2 className="h-4 w-4 text-primary" /> Pharmacy Details</div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="md:col-span-2"><Label>Pharmacy name</Label><Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></div>
-                <div className="md:col-span-2"><Label>Address</Label><Textarea rows={2} value={draft.address} onChange={(e) => setDraft({ ...draft, address: e.target.value })} /></div>
-                <div><Label>Phone</Label><Input value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} /></div>
-                <div><Label>Email</Label><Input value={draft.email || ""} onChange={(e) => setDraft({ ...draft, email: e.target.value })} /></div>
-                <div className="md:col-span-2"><Label>Premise / PCN License</Label><Input value={draft.premiseLicense || ""} onChange={(e) => setDraft({ ...draft, premiseLicense: e.target.value })} /></div>
-              </div>
-              {/* STEP 37d-4: with several branches, say whose address, phone and licence these are */}
-              {severalBranches && (
-                <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-                  <Store className="mt-px h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    The address, phone and PCN licence here are the <span className="font-medium text-foreground">Main branch's</span> (they print on its receipts and reports).
-                    {" "}Each other branch has its own{showBranches ? <>, in <button type="button" className="font-medium text-primary underline-offset-2 hover:underline" onClick={() => setTab("branches")}>Settings → Branches</button></> : " (the Owner sets them in Settings → Branches)"}.
-                  </span>
-                </p>
-              )}
-              <div className="flex justify-end">
-                <Button onClick={() => { store.updateSettings(draft); toast.success("Pharmacy details saved"); }}>Save changes</Button>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="branding">
-          <div className="grid gap-4 md:grid-cols-2">
-            <Card className="shadow-card">
+          <div className="grid gap-4 lg:grid-cols-3">
+            <Card className="shadow-card lg:col-span-2">
               <CardContent className="space-y-3 p-4">
-                <div className="flex items-center gap-2 pb-1 text-sm font-medium">
-                  <ImageIcon className="h-4 w-4 text-primary" /> Pharmacy Logo
+                <div className="flex items-center gap-2 pb-2 text-sm font-medium"><Building2 className="h-4 w-4 text-primary" /> Pharmacy Details</div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="md:col-span-2"><Label>Pharmacy name</Label><Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></div>
+                  <div className="md:col-span-2"><Label>Address</Label><Textarea rows={2} value={draft.address} onChange={(e) => setDraft({ ...draft, address: e.target.value })} /></div>
+                  <div><Label>Phone</Label><Input value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} /></div>
+                  <div><Label>Email</Label><Input value={draft.email || ""} onChange={(e) => setDraft({ ...draft, email: e.target.value })} /></div>
+                  <div className="md:col-span-2"><Label>Premise / PCN License</Label><Input value={draft.premiseLicense || ""} onChange={(e) => setDraft({ ...draft, premiseLicense: e.target.value })} /></div>
                 </div>
-                <p className="text-xs text-muted-foreground">Square image. Shown in sidebar, dashboard header, and printed receipts.</p>
-                <div className="flex items-center gap-4">
-                  {draft.logo
-                    ? <img src={draft.logo} alt="logo" className="h-24 w-24 rounded-lg object-cover border bg-white" />
-                    : <div className="flex h-24 w-24 items-center justify-center rounded-lg border bg-muted text-muted-foreground"><ImageIcon className="h-8 w-8" /></div>
-                  }
-                  <div className="space-y-2">
-                    <input ref={logoRef} type="file" accept="image/*" className="hidden" onChange={(e) => uploadLogo(e.target.files?.[0])} />
-                    <Button type="button" size="sm" variant="outline" onClick={() => logoRef.current?.click()}>
-                      <Upload className="mr-1.5 h-3.5 w-3.5" />Upload logo
-                    </Button>
-                    {draft.logo && (
-                      <Button type="button" size="sm" variant="ghost" onClick={() => setDraft({ ...draft, logo: "" })}>Remove</Button>
-                    )}
-                  </div>
-                </div>
+                {/* STEP 37d-4: with several branches, say whose address, phone and licence these are */}
+                {severalBranches && (
+                  <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
+                    <Store className="mt-px h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      The address, phone and PCN licence here are the <span className="font-medium text-foreground">Main branch's</span> (they print on its receipts and reports).
+                      {" "}Each other branch has its own{showBranches ? <>, in <button type="button" className="font-medium text-primary underline-offset-2 hover:underline" onClick={() => setTab("branches")}>Settings → Branches</button></> : " (the Owner sets them in Settings → Branches)"}.
+                    </span>
+                  </p>
+                )}
               </CardContent>
             </Card>
 
-            <Card className="shadow-card">
-              <CardContent className="space-y-3 p-4">
-                <div className="flex items-center gap-2 pb-1 text-sm font-medium">
-                  <User className="h-4 w-4 text-primary" /> Pharmacist-in-Charge
-                </div>
-                <p className="text-xs text-muted-foreground">Photo of the pharmacy owner / superintendent pharmacist. Appears top-right of the app header.</p>
-                <div className="flex items-center gap-4">
-                  {draft.ownerPhoto
-                    ? <img src={draft.ownerPhoto} alt="owner" className="h-24 w-24 rounded-full object-cover border" />
-                    : <div className="flex h-24 w-24 items-center justify-center rounded-full border bg-muted text-muted-foreground"><User className="h-8 w-8" /></div>
-                  }
-                  <div className="space-y-2 flex-1">
-                    <Input placeholder="Pharmacist name" value={draft.ownerName || ""} onChange={(e) => setDraft({ ...draft, ownerName: e.target.value })} />
-                    <input ref={ownerRef} type="file" accept="image/*" className="hidden" onChange={(e) => uploadOwnerPhoto(e.target.files?.[0])} />
-                    <div className="flex gap-2">
-                      <Button type="button" size="sm" variant="outline" onClick={() => ownerRef.current?.click()}>
-                        <Upload className="mr-1.5 h-3.5 w-3.5" />Upload photo
+            <div className="space-y-4">
+              <Card className="shadow-card">
+                <CardContent className="space-y-3 p-4">
+                  <div className="flex items-center gap-2 pb-1 text-sm font-medium">
+                    <ImageIcon className="h-4 w-4 text-primary" /> Pharmacy Logo
+                  </div>
+                  <p className="text-xs text-muted-foreground">Square image. Shown in sidebar, dashboard header, and printed receipts.</p>
+                  <div className="flex items-center gap-4">
+                    {draft.logo
+                      ? <img src={draft.logo} alt="logo" className="h-24 w-24 shrink-0 rounded-lg object-cover border bg-white" />
+                      : <div className="flex h-24 w-24 shrink-0 items-center justify-center rounded-lg border bg-muted text-muted-foreground"><ImageIcon className="h-8 w-8" /></div>
+                    }
+                    <div className="space-y-2">
+                      <input ref={logoRef} type="file" accept="image/*" className="hidden" onChange={(e) => uploadLogo(e.target.files?.[0])} />
+                      <Button type="button" size="sm" variant="outline" onClick={() => logoRef.current?.click()}>
+                        <Upload className="mr-1.5 h-3.5 w-3.5" />Upload logo
                       </Button>
-                      {draft.ownerPhoto && (
-                        <Button type="button" size="sm" variant="ghost" onClick={() => setDraft({ ...draft, ownerPhoto: "" })}>Remove</Button>
+                      {draft.logo && (
+                        <Button type="button" size="sm" variant="ghost" onClick={() => setDraft({ ...draft, logo: "" })}>Remove</Button>
                       )}
                     </div>
                   </div>
-                </div>
-              </CardContent>
-            </Card>
+                </CardContent>
+              </Card>
+
+              <Card className="shadow-card">
+                <CardContent className="space-y-3 p-4">
+                  <div className="flex items-center gap-2 pb-1 text-sm font-medium">
+                    <User className="h-4 w-4 text-primary" /> Pharmacist-in-Charge
+                  </div>
+                  <p className="text-xs text-muted-foreground">Photo of the pharmacy owner / superintendent pharmacist. Appears top-right of the app header.</p>
+                  <div className="flex items-center gap-4">
+                    {draft.ownerPhoto
+                      ? <img src={draft.ownerPhoto} alt="owner" className="h-24 w-24 shrink-0 rounded-full object-cover border" />
+                      : <div className="flex h-24 w-24 shrink-0 items-center justify-center rounded-full border bg-muted text-muted-foreground"><User className="h-8 w-8" /></div>
+                    }
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <Input placeholder="Pharmacist name" value={draft.ownerName || ""} onChange={(e) => setDraft({ ...draft, ownerName: e.target.value })} />
+                      <input ref={ownerRef} type="file" accept="image/*" className="hidden" onChange={(e) => uploadOwnerPhoto(e.target.files?.[0])} />
+                      <div className="flex flex-wrap gap-2">
+                        <Button type="button" size="sm" variant="outline" onClick={() => ownerRef.current?.click()}>
+                          <Upload className="mr-1.5 h-3.5 w-3.5" />Upload photo
+                        </Button>
+                        {draft.ownerPhoto && (
+                          <Button type="button" size="sm" variant="ghost" onClick={() => setDraft({ ...draft, ownerPhoto: "" })}>Remove</Button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
           </div>
           <div className="mt-3 flex justify-end">
-            <Button onClick={saveBranding}>Save branding</Button>
+            <Button onClick={saveDetails}>Save changes</Button>
           </div>
         </TabsContent>
 
