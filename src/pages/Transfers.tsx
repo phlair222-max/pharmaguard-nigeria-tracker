@@ -522,12 +522,42 @@ function NewTransferDialog({ sendable, open, products, stock, defaultFrom, onClo
     () => branchView(products, stock, from, { listOnly: true }).filter((p) => p.active !== false && p.quantity > 0),
     [products, stock, from]);
   const byId = useMemo(() => new Map(available.map((p) => [p.id, p])), [available]);
-  const matches = useMemo(() => {
-    const s = find.trim().toLowerCase();
-    if (!s) return [];
+  // Search the way people expect: every typed word must be the START of a
+  // word in the name or generic name, so "a" finds "Amoxicillin" and
+  // "Vitamin A" but not "Paracetamol", and "para 500" finds "Paracetamol
+  // 500mg". From 3 letters a word may also be inside a word ("cillin" finds
+  // "Amoxicillin"). A full barcode or batch, or the start of a batch, also
+  // works. Best first: name starts with what was typed, then a word of the
+  // name, then the generic name, then the batch, then inside a word; A to Z
+  // (numbers in order: 500mg before 1000mg), and for one drug the batch that
+  // expires first.
+  const MAX_SHOWN = 20;
+  const { matches, matchCount } = useMemo(() => {
+    const raw = find.trim(), term = raw.toLowerCase();
+    if (!term) return { matches: [] as Product[], matchCount: 0 };
+    const wordsOf = (x: string) => x.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    const words = wordsOf(term);
     const inList = new Set(lines.map((l) => l.productId));
-    return available.filter((p) => !inList.has(p.id) && (p.name.toLowerCase().includes(s) || (p.generic || "").toLowerCase().includes(s)
-      || (p.batch || "").toLowerCase().includes(s) || (p.barcode || "") === find.trim())).slice(0, 8);
+    const rank = (p: Product) => {
+      const name = p.name.toLowerCase(), batch = (p.batch || "").toLowerCase();
+      if ((p.barcode && p.barcode === raw) || (batch && batch === term)) return 0;
+      if (name.startsWith(term)) return 1;
+      const nameWords = wordsOf(p.name), allWords = [...nameWords, ...wordsOf(p.generic || "")];
+      const startsAWord = (ws: string[]) => words.length > 0 && words.every((w) => ws.some((x) => x.startsWith(w)));
+      if (startsAWord(nameWords)) return 2;
+      if (startsAWord(allWords)) return 3;
+      if (batch && batch.startsWith(term)) return 4;
+      const hay = `${name} ${(p.generic || "").toLowerCase()} ${batch}`;
+      if (words.length > 0 && words.every((w) => w.length >= 3 && hay.includes(w))) return 5;
+      return -1;
+    };
+    const found = available
+      .filter((p) => !inList.has(p.id))
+      .map((p) => ({ p, r: rank(p) }))
+      .filter((x) => x.r >= 0)
+      .sort((a, b) => a.r - b.r || a.p.name.localeCompare(b.p.name, undefined, { numeric: true, sensitivity: "base" }) || (a.p.expiry || "9999").localeCompare(b.p.expiry || "9999"))
+      .map((x) => x.p);
+    return { matches: found.slice(0, MAX_SHOWN), matchCount: found.length };
   }, [find, available, lines]);
   const fromName = open.find((x) => x.id === from)?.name ?? "";
   const toName = open.find((x) => x.id === to)?.name ?? "";
@@ -587,6 +617,11 @@ function NewTransferDialog({ sendable, open, products, stock, defaultFrom, onClo
           {find.trim() && (
             <div className="mt-1 max-h-56 overflow-y-auto rounded-md border bg-popover shadow-sm">
               {matches.length === 0 && <div className="px-3 py-2 text-sm text-muted-foreground">No product with stock in {fromName} matches.</div>}
+              {matchCount > matches.length && (
+                <div className="border-b px-3 py-1.5 text-[11px] text-muted-foreground">
+                  Showing {matches.length} of {num(matchCount)}: type more of the name to narrow it down.
+                </div>
+              )}
               {matches.map((p) => (
                 <button key={p.id} type="button" onClick={() => add(p.id)}
                   className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm hover:bg-muted">
