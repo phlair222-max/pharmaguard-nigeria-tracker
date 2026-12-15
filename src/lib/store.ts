@@ -209,6 +209,38 @@ export type BranchStock = {
   // STEP 37d-5b: this branch's own selling price, set by the Owner (empty = the product's price)
   sellingPrice?: number | null;
 };
+// STEP 37e-2: stock moved from one branch to another (stock_transfers, Step 37e-1).
+// Sent (the stock leaves the sending branch and is on the way), then received
+// (what arrived goes into the receiving branch) or cancelled (it goes back).
+export type TransferStatus = "in_transit" | "received" | "cancelled";
+export type TransferItem = {
+  productId: string;
+  productName: string;
+  batch?: string;
+  expiry?: string;
+  controlled: boolean;
+  qtySent: number;
+  qtyReceived: number | null;   // null until received
+};
+export type StockTransfer = {
+  id: string;
+  number: number;               // TR-0001, TR-0002, ... (transferLabel)
+  fromBranchId: string;
+  toBranchId: string;
+  status: TransferStatus;
+  hasControlled: boolean;
+  note?: string;
+  sentByName?: string;
+  sentAt: string;
+  receivedByName?: string;
+  receivedAt?: string;
+  receiveNote?: string;
+  cancelledByName?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
+  items: TransferItem[];
+};
+export const transferLabel = (n: number) => `TR-${String(n).padStart(4, "0")}`;
 // STEP 37d-2: the Owner's view of all branches together (totals). Selling and
 // changing stock always need one branch.
 export const ALL_BRANCHES = "all";
@@ -269,6 +301,10 @@ type DB = {
   branchStock: Record<string, Record<string, BranchStock>>;
   selectedBranch: string;
   branchesLoaded: boolean;
+  // STEP 37e-2: stock transfers this person may see (read from the server
+  // only; not kept on the device)
+  transfers: StockTransfer[];
+  transfersLoaded: boolean;
 };
 
 const KEY = "pharmaguard_db_v3";
@@ -576,6 +612,63 @@ function removeBranchRows(branchId: string, ids: string[]) {
 function setBranchRows(branchId: string, rows: Record<string, BranchStock>) {
   db.branchStock = { ...db.branchStock, [branchId]: { ...(db.branchStock[branchId] || {}), ...rows } };
 }
+// STEP 37e-2: after a transfer was sent, received or cancelled: one branch's
+// new figures as the database gave them, and the products' totals with them.
+// restocked: the receiving branch's last-restocked date (also the product's
+// for the Main branch, as in the database).
+function applyStockAfter(branchId: string, items: { product_id: string; quantity_after?: number }[], restocked?: string) {
+  const branch = db.branches.find((b) => b.id === branchId);
+  const rows: Record<string, BranchStock> = {};
+  const delta = new Map<string, number>();
+  for (const it of items) {
+    if (it.quantity_after === undefined || it.quantity_after === null) continue;
+    const cur = db.branchStock[branchId]?.[it.product_id] ?? { quantity: 0, reorderLevel: null, reorderQuantity: null };
+    rows[it.product_id] = { ...cur, quantity: Number(it.quantity_after), ...(restocked ? { lastRestocked: restocked } : {}) };
+    delta.set(it.product_id, Number(it.quantity_after) - Number(cur.quantity));
+  }
+  if (delta.size === 0) return;
+  db.products = db.products.map((p) => {
+    if (!delta.has(p.id)) return p;
+    const np = { ...p, quantity: p.quantity + delta.get(p.id)! };
+    return restocked && branch?.isMain ? { ...np, lastRestocked: restocked } : np;
+  });
+  setBranchRows(branchId, rows);
+}
+const TRANSFER_SELECT = "id, number, from_branch_id, to_branch_id, status, has_controlled, note, sent_by_name, sent_at, received_by_name, received_at, receive_note, cancelled_by_name, cancelled_at, cancel_reason, stock_transfer_items(product_id, product_name, batch, expiry, controlled, qty_sent, qty_received)";
+function rowToTransfer(r: any): StockTransfer {
+  return {
+    id: r.id, number: Number(r.number), fromBranchId: r.from_branch_id, toBranchId: r.to_branch_id, status: r.status,
+    hasControlled: r.has_controlled === true, note: r.note || undefined,
+    sentByName: r.sent_by_name || undefined, sentAt: r.sent_at,
+    receivedByName: r.received_by_name || undefined, receivedAt: r.received_at || undefined, receiveNote: r.receive_note || undefined,
+    cancelledByName: r.cancelled_by_name || undefined, cancelledAt: r.cancelled_at || undefined, cancelReason: r.cancel_reason || undefined,
+    items: ((r.stock_transfer_items || []) as any[]).map((i) => ({
+      productId: i.product_id, productName: i.product_name, batch: i.batch || undefined, expiry: i.expiry || undefined,
+      controlled: i.controlled === true, qtySent: Number(i.qty_sent), qtyReceived: i.qty_received === null || i.qty_received === undefined ? null : Number(i.qty_received),
+    })).sort((a, b) => a.productName.localeCompare(b.productName)),
+  };
+}
+// STEP 37e-2: every transfer on the way, and the 200 newest finished ones
+// (the database shows each person only transfers from or to their branches)
+async function fetchTransfers(): Promise<StockTransfer[] | null> {
+  try {
+    const [open, done] = await Promise.all([
+      (supabase.from as any)("stock_transfers").select(TRANSFER_SELECT).eq("status", "in_transit").order("sent_at", { ascending: false }).limit(1000),
+      (supabase.from as any)("stock_transfers").select(TRANSFER_SELECT).neq("status", "in_transit").order("sent_at", { ascending: false }).limit(200),
+    ]);
+    if (open.error || done.error) { console.error("[transfers] could not load:", (open.error || done.error)?.message); return null; }
+    return [...(open.data || []), ...(done.data || [])].map(rowToTransfer).sort((a, b) => b.number - a.number);
+  } catch (e: any) {
+    console.error("[transfers] could not load:", e?.message);
+    return null;
+  }
+}
+// STEP 37e-2: only the Owner and Pharmacists work with transfers, and only in a
+// pharmacy that has (or had) more than one branch
+function wantsTransfers(): boolean {
+  const r = db.user?.memberRole;
+  return (r === "Owner" || r === "Pharmacist") && db.branches.length > 1 && !db.user?.isApiClient;
+}
 // STEP 37d-2: stock is only changed once the branches are loaded (otherwise
 // the app cannot know which branch's stock it is)
 export const BRANCHES_NOT_LOADED = "Your branches have not loaded, so stock cannot be changed right now. Reload the page (Ctrl+Shift+R) and try again.";
@@ -613,6 +706,7 @@ function emptyDb(): DB {
     isOffline: typeof navigator !== "undefined" ? !navigator.onLine : false,
     heldForOthers: { count: 0, names: [] }, // STEP 29: worked out at sign-in
     branches: [], myBranchIds: [], branchStock: {}, selectedBranch: "", branchesLoaded: false, // STEP 37d-2
+    transfers: [], transfersLoaded: false, // STEP 37e-2
     controlledDispense: [], loginActivity: [],
     credentials: [
       { username: "admin", passwordHash: hashPwd("admin") },
@@ -658,6 +752,7 @@ function load(): DB {
     parsed.branchStock = parsed.branchStock && typeof parsed.branchStock === "object" ? parsed.branchStock : {};
     parsed.selectedBranch = typeof parsed.selectedBranch === "string" ? parsed.selectedBranch : "";
     parsed.branchesLoaded = parsed.branchesLoaded === true && parsed.branches.length > 0;
+    parsed.transfers = []; parsed.transfersLoaded = false; // STEP 37e-2: read again from the server
     return parsed;
   } catch {
     return emptyDb();
@@ -670,6 +765,7 @@ const listeners = new Set<() => void>();
 function sanitizeForPersist(state: DB): DB {
   return {
     ...state,
+    transfers: [], transfersLoaded: false, // STEP 37e-2: not kept on the device
     controlledDispense: state.controlledDispense.map((d) =>
       d.syncStatus === "synced" || d.syncStatus === undefined
         ? { ...d, patientName: "[synced — see cloud record]", patientPhone: undefined, prescriber: "[synced — see cloud record]", prescriberRegNo: undefined }
@@ -902,6 +998,87 @@ export const store = {
   // price, = back to the product's price. Owner only; the database checks it
   // and records it in the Audit Trail. Setting a price adds the product to the
   // branch's list.
+  // STEP 37e-2: stock transfers between branches (Step 37e-1). The database
+  // checks who is asking, the branches and the stock, and records each in the
+  // Audit Trail; here the screens are updated with its answer.
+  async reloadTransfers(): Promise<boolean> {
+    const t = await fetchTransfers();
+    if (!t) return false;
+    db.transfers = t; db.transfersLoaded = true;
+    notify();
+    return true;
+  },
+  async sendTransfer(fromBranchId: string, toBranchId: string, lines: { productId: string; quantity: number }[], note?: string):
+      Promise<{ ok: true; id: string; number: number } | { ok: false; error: string }> {
+    if (!db.branchesLoaded) return { ok: false, error: BRANCHES_NOT_LOADED };
+    if (lines.length === 0) return { ok: false, error: "Choose at least one product to send" };
+    try {
+      const { data, error } = await withTimeout(
+        (supabase.rpc as any)("send_stock_transfer", {
+          p_from_branch: fromBranchId, p_to_branch: toBranchId,
+          p_items: lines.map((l) => ({ product_id: l.productId, quantity: l.quantity })), p_note: note?.trim() || null,
+        }),
+        SALE_WRITE_TIMEOUT_MS,
+      ) as { data: any; error: any };
+      if (error) return { ok: false, error: error.message || "The transfer was not sent" };
+      applyStockAfter(fromBranchId, data?.items || []);
+      persist();
+      notify();
+      await this.reloadTransfers();
+      return { ok: true, id: data.id, number: Number(data.number) };
+    } catch (e: any) {
+      return { ok: false, error: isNetworkErrorMessage(e?.message)
+        ? "No answer from the server (slow or no connection), so it is not known whether the transfer was sent. Wait a moment and check the Transfers list before trying again."
+        : (e?.message || "The transfer was not sent") };
+    }
+  },
+  // received: what arrived, for every product; null = everything arrived
+  async receiveTransfer(id: string, received: { productId: string; quantityReceived: number }[] | null, note?: string): Promise<StockResult> {
+    if (!db.branchesLoaded) return { ok: false, error: BRANCHES_NOT_LOADED };
+    const t = db.transfers.find((x) => x.id === id);
+    try {
+      const { data, error } = await withTimeout(
+        (supabase.rpc as any)("receive_stock_transfer", {
+          p_transfer_id: id,
+          p_items: received ? received.map((r) => ({ product_id: r.productId, quantity_received: r.quantityReceived })) : null,
+          p_note: note?.trim() || null,
+        }),
+        SALE_WRITE_TIMEOUT_MS,
+      ) as { data: any; error: any };
+      if (error) return { ok: false, error: error.message || "The transfer was not received" };
+      const to = data?.to_branch_id || t?.toBranchId;
+      if (to) applyStockAfter(to, data?.items || [], today()); // the date as the database sets it (its current_date)
+      persist();
+      notify();
+      await this.reloadTransfers();
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: isNetworkErrorMessage(e?.message)
+        ? "No answer from the server (slow or no connection), so it is not known whether the transfer was received. Wait a moment and check the Transfers list before trying again."
+        : (e?.message || "The transfer was not received") };
+    }
+  },
+  async cancelTransfer(id: string, reason: string): Promise<StockResult> {
+    if (!db.branchesLoaded) return { ok: false, error: BRANCHES_NOT_LOADED };
+    const t = db.transfers.find((x) => x.id === id);
+    try {
+      const { data, error } = await withTimeout(
+        (supabase.rpc as any)("cancel_stock_transfer", { p_transfer_id: id, p_reason: reason.trim() }),
+        SALE_WRITE_TIMEOUT_MS,
+      ) as { data: any; error: any };
+      if (error) return { ok: false, error: error.message || "The transfer was not cancelled" };
+      const from = data?.from_branch_id || t?.fromBranchId;
+      if (from) applyStockAfter(from, data?.items || []);
+      persist();
+      notify();
+      await this.reloadTransfers();
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: isNetworkErrorMessage(e?.message)
+        ? "No answer from the server (slow or no connection), so it is not known whether the transfer was cancelled. Wait a moment and check the Transfers list before trying again."
+        : (e?.message || "The transfer was not cancelled") };
+    }
+  },
   async setBranchPrice(branchId: string, productId: string, price: number | null): Promise<StockResult> {
     if (!db.branchesLoaded) return { ok: false, error: BRANCHES_NOT_LOADED };
     const branch = db.branches.find((b) => b.id === branchId);
@@ -1571,7 +1748,8 @@ export const store = {
 
     try {
       const cutoff = salesCutoffISO();
-      const [salesR, prodsR, orgR, marginsR, branchR] = await Promise.all([
+      const wantT = wantsTransfers(); // STEP 37e-2
+      const [salesR, prodsR, orgR, marginsR, branchR, transfersR] = await Promise.all([
         supabase.from("sales").select(SALES_SELECT).eq("organization_id", orgId).gte("created_at", cutoff).order("created_at", { ascending: false }),
         supabase.from("products_safe_view").select("*").eq("organization_id", orgId).range(0, 4999),
         (supabase.from as any)("organizations")
@@ -1579,8 +1757,15 @@ export const store = {
           .eq("id", orgId).maybeSingle(),
         fetchMargins(cutoff),
         fetchBranchData(orgId), // STEP 37d-2
+        wantT ? fetchTransfers() : Promise.resolve(null), // STEP 37e-2
       ]);
       let changed = false;
+      // STEP 37e-2: transfers (sent or received in another branch, on another device)
+      if (transfersR) {
+        if (JSON.stringify(transfersR) !== JSON.stringify(db.transfers) || !db.transfersLoaded) {
+          db.transfers = transfersR; db.transfersLoaded = true; changed = true;
+        }
+      }
       // STEP 37d-2: branches, the ones this person may use, and branch stock
       if (branchR) {
         const before = JSON.stringify([db.branches, db.myBranchIds, db.branchStock, db.selectedBranch]);
@@ -1913,6 +2098,7 @@ export const store = {
       if (branchR) applyBranchData(branchR);
       else toast.error("Could not load your branches — stock is shown for the whole pharmacy and cannot be changed. Reload the page to try again.", { duration: 10000 });
       persist();
+      if (wantsTransfers()) void this.reloadTransfers(); // STEP 37e-2
 
       this.startRealtime(orgId);
     } finally {
@@ -2594,4 +2780,28 @@ export function usePlan() {
     cancelAtPeriodEnd: user?.cancelAtPeriodEnd ?? false, // STEP 35e
     isApiClient: user?.isApiClient ?? false, // STEP 36f
   };
+}
+
+// STEP 37e-2: the stock transfers the chosen branch takes part in (every one
+// with "All branches"), and who may do what, by the database's rules: the
+// Owner in every branch; a Pharmacist only in branches they work in; never a
+// Cashier. waiting = on the way to a branch this person can receive into.
+export function useTransfers() {
+  const transfers = useStore((s) => s.transfers);
+  const loaded = useStore((s) => s.transfersLoaded);
+  const role = useStore((s) => s.user?.memberRole);
+  const myIds = useStore((s) => s.myBranchIds);
+  const b = useBranch();
+  return useMemo(() => {
+    const cur = b.isAll ? null : b.current;
+    const list = cur ? transfers.filter((t) => t.fromBranchId === cur.id || t.toBranchId === cur.id) : transfers;
+    const works = (id: string) => role === "Owner" || (role === "Pharmacist" && myIds.includes(id));
+    const isOpen = (id: string) => b.branches.find((x) => x.id === id)?.status === "open";
+    const canSendFrom = (id: string) => works(id) && isOpen(id);
+    const canReceive = (t: StockTransfer) => t.status === "in_transit" && works(t.toBranchId) && isOpen(t.toBranchId);
+    const canCancel = (t: StockTransfer) => t.status === "in_transit" && works(t.fromBranchId);
+    const name = (id: string) => b.branches.find((x) => x.id === id)?.name ?? "Unknown branch";
+    const waiting = list.filter((t) => canReceive(t) && (!cur || t.toBranchId === cur.id));
+    return { list, loaded, waiting, canSendFrom, canReceive, canCancel, name };
+  }, [transfers, loaded, role, myIds, b]);
 }
