@@ -2,9 +2,9 @@ import { useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip as UITooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { useStore, salesVelocityMap, movementSpeed, usePlan, useBranchProducts, useBranchSales, useBranchScope, productSellValue } from "@/lib/store"; // STEP 37d-3b: + branch; STEP 37d-5b: + productSellValue
+import { useStore, salesVelocityMap, movementSpeed, usePlan, useBranchProducts, useBranchSales, useBranchScope, productSellValue, useTransfers, transferLabel } from "@/lib/store"; // STEP 37d-3b: + branch; STEP 37d-5b: + productSellValue; STEP 37e-2: + transfers
 import { NGN, num, expiryTier, expiryBadgeClass, daysUntil, movementBadgeClass, formatShelfLocation } from "@/lib/format";
-import { TrendingUp, Receipt, Wallet, AlertTriangle, PackageX, CalendarClock, Boxes, Banknote, Activity, Info, Flame, User, X, FileText, Loader2, Printer, Building2 } from "lucide-react"; // STEP 37d-3b: + Building2
+import { TrendingUp, Receipt, Wallet, AlertTriangle, PackageX, CalendarClock, Boxes, Banknote, Activity, Info, Flame, User, X, FileText, Loader2, Printer, Building2, Truck } from "lucide-react"; // STEP 37d-3b: + Building2; STEP 37e-2: + Truck
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, BarChart, Bar } from "recharts";
 import { format, startOfDay } from "date-fns";
 import { Link } from "react-router-dom";
@@ -594,6 +594,9 @@ export default function Dashboard() {
           </div>
         </div>
 
+        {/* STEP 37e-2: stock transfers waiting to be received */}
+        <TransfersWaitingBanner />
+
         {/* Expiry banners */}
         <ExpiryBanner tiers={expiryBannerTiers} />
 
@@ -837,5 +840,26 @@ function AlertCard({ icon: Icon, label, count, tone, hint, link }: any) {
         </CardContent>
       </Card>
     </Link>
+  );
+}
+
+// STEP 37e-2: stock on the way to a branch this person can receive into (the
+// chosen branch, or all of them). Receiving it puts it into that branch's stock.
+function TransfersWaitingBanner() {
+  const tr = useTransfers();
+  if (tr.waiting.length === 0) return null;
+  const t = tr.waiting[tr.waiting.length - 1]; // the oldest
+  const many = tr.waiting.length > 1;
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">
+      <Truck className="h-4 w-4 shrink-0" />
+      <span className="min-w-0 flex-1">
+        {many
+          ? <><strong>{tr.waiting.length} stock transfers</strong> are on the way to be received (the oldest: {transferLabel(t.number)} from {tr.name(t.fromBranchId)}).</>
+          : <><strong>{transferLabel(t.number)}</strong> from {tr.name(t.fromBranchId)} is on the way to {tr.name(t.toBranchId)}.</>}
+        {" "}Receive it when the goods arrive, so they count in the branch's stock.
+      </span>
+      <Link to="/transfers" className="shrink-0 font-medium underline-offset-2 hover:underline">Open Transfers →</Link>
+    </div>
   );
 }
