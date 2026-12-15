@@ -5,12 +5,12 @@ import {
   SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger,
   SidebarHeader, SidebarFooter, useSidebar,
 } from "@/components/ui/sidebar";
-import { LayoutDashboard, Package, ShoppingCart, FileBarChart2, ShieldAlert, History, LogOut, Pill, Moon, Sun, Truck, ReceiptText, Settings as SettingsIcon, Sparkles, ShieldCheck, Lock, Zap, CloudOff, Loader2 } from "lucide-react";
+import { LayoutDashboard, Package, ShoppingCart, FileBarChart2, ShieldAlert, History, LogOut, Pill, Moon, Sun, Truck, ReceiptText, Settings as SettingsIcon, Sparkles, ShieldCheck, Lock, Zap, CloudOff, Loader2, ArrowLeftRight } from "lucide-react"; // STEP 37e-2: + ArrowLeftRight
 import { Button } from "@/components/ui/button";
 // STEP 29: confirmation box when logging out with unsent records
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { toast } from "sonner";
-import { store, useStore, usePlan } from "@/lib/store";
+import { store, useStore, usePlan, useTransfers } from "@/lib/store"; // STEP 37e-2: + useTransfers
 import { useTheme } from "next-themes";
 import HeaderTicker from "./HeaderTicker";
 import { BranchPicker } from "@/components/BranchPicker"; // STEP 37d-2
@@ -28,6 +28,8 @@ const ALL_ITEMS = [
   // regardless of the hydratedRef dedupe (a fresh mount has a fresh ref).
   { title: "Dashboard",       url: "/dashboard", icon: LayoutDashboard, planKey: null,                   page: "dashboard" as PageKey    },
   { title: "Inventory",       url: "/inventory", icon: Package,         planKey: null,                   page: "inventory" as PageKey    },
+  // STEP 37e-2: shown only when the pharmacy has more than one branch
+  { title: "Transfers",       url: "/transfers", icon: ArrowLeftRight,  planKey: null,                   page: "transfers" as PageKey    },
   { title: "POS / Sales",     url: "/pos",       icon: ShoppingCart,    planKey: null,                   page: "pos" as PageKey          },
   { title: "Sales History",   url: "/sales",     icon: ReceiptText,     planKey: null,                   page: "salesHistory" as PageKey },
   { title: "Suppliers",       url: "/suppliers", icon: Truck,           planKey: "canSuppliers",         page: "suppliers" as PageKey    },
@@ -48,6 +50,10 @@ function AppSidebar() {
   const planGates = usePlan();
   const role = resolveEffectiveRole(user);
   const isApiClient = user?.isApiClient === true; // STEP 36f
+  // STEP 37e-2: Transfers only with more than one branch; the number of
+  // transfers on the way to a branch this person can receive into
+  const severalBranches = useStore((s) => s.branches.length > 1);
+  const waitingTransfers = useTransfers().waiting.length;
 
   const adminItem = { title: "Platform Admin", url: "/admin", icon: ShieldCheck };
 
@@ -87,6 +93,7 @@ function AppSidebar() {
                 // Role gate — single source of truth in permissions.ts
                 // (STEP 36f: an API client sees only its own pages)
                 if (!canAccessPage(role, item.page, isApiClient)) return null;
+                if (item.page === "transfers" && !severalBranches) return null; // STEP 37e-2
                 // Plan gate check (same for all roles — plan belongs to the org, not the user)
                 const planLocked = item.planKey ? !planGates[item.planKey as keyof typeof planGates] : false;
                 // Non-Owner roles can't upgrade the plan themselves — hide
@@ -116,6 +123,13 @@ function AppSidebar() {
                         >
                           <item.icon className="h-4 w-4" />
                           {!collapsed && <span>{item.title}</span>}
+                          {/* STEP 37e-2: transfers waiting to be received */}
+                          {item.page === "transfers" && waitingTransfers > 0 && (
+                            <span className={collapsed ? "absolute right-1 top-1 h-2 w-2 rounded-full bg-amber-500" : "ml-auto rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold leading-4 text-white"}
+                              title={`${waitingTransfers} transfer${waitingTransfers === 1 ? "" : "s"} on the way to be received`}>
+                              {collapsed ? null : waitingTransfers}
+                            </span>
+                          )}
                         </NavLink>
                       )}
                     </SidebarMenuButton>
