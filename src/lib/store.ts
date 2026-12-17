@@ -305,6 +305,7 @@ type DB = {
   // only; not kept on the device)
   transfers: StockTransfer[];
   transfersLoaded: boolean;
+  transfersFailed: boolean;     // STEP 37e-3: the last attempt to read them failed
 };
 
 const KEY = "pharmaguard_db_v3";
@@ -650,14 +651,21 @@ function rowToTransfer(r: any): StockTransfer {
 }
 // STEP 37e-2: every transfer on the way, and the 200 newest finished ones
 // (the database shows each person only transfers from or to their branches)
+// STEP 37e-3: + every transfer with controlled drugs, however old: they are
+// lines of the Poisons Register, which must be complete (up to 5000)
+const CONTROLLED_TRANSFERS_MAX = 5000;
 async function fetchTransfers(): Promise<StockTransfer[] | null> {
   try {
-    const [open, done] = await Promise.all([
+    const [open, done, ctl] = await Promise.all([
       (supabase.from as any)("stock_transfers").select(TRANSFER_SELECT).eq("status", "in_transit").order("sent_at", { ascending: false }).limit(1000),
       (supabase.from as any)("stock_transfers").select(TRANSFER_SELECT).neq("status", "in_transit").order("sent_at", { ascending: false }).limit(200),
+      (supabase.from as any)("stock_transfers").select(TRANSFER_SELECT).eq("has_controlled", true).order("sent_at", { ascending: false }).limit(CONTROLLED_TRANSFERS_MAX), // STEP 37e-3
     ]);
-    if (open.error || done.error) { console.error("[transfers] could not load:", (open.error || done.error)?.message); return null; }
-    return [...(open.data || []), ...(done.data || [])].map(rowToTransfer).sort((a, b) => b.number - a.number);
+    if (open.error || done.error || ctl.error) { console.error("[transfers] could not load:", (open.error || done.error || ctl.error)?.message); return null; }
+    // STEP 37e-3: a transfer can come back in two lists: keep it once
+    const byId = new Map<string, any>();
+    for (const r of [...(open.data || []), ...(done.data || []), ...(ctl.data || [])]) byId.set(r.id, r);
+    return [...byId.values()].map(rowToTransfer).sort((a, b) => b.number - a.number);
   } catch (e: any) {
     console.error("[transfers] could not load:", e?.message);
     return null;
@@ -706,7 +714,7 @@ function emptyDb(): DB {
     isOffline: typeof navigator !== "undefined" ? !navigator.onLine : false,
     heldForOthers: { count: 0, names: [] }, // STEP 29: worked out at sign-in
     branches: [], myBranchIds: [], branchStock: {}, selectedBranch: "", branchesLoaded: false, // STEP 37d-2
-    transfers: [], transfersLoaded: false, // STEP 37e-2
+    transfers: [], transfersLoaded: false, transfersFailed: false, // STEP 37e-2; STEP 37e-3: + transfersFailed
     controlledDispense: [], loginActivity: [],
     credentials: [
       { username: "admin", passwordHash: hashPwd("admin") },
@@ -752,7 +760,7 @@ function load(): DB {
     parsed.branchStock = parsed.branchStock && typeof parsed.branchStock === "object" ? parsed.branchStock : {};
     parsed.selectedBranch = typeof parsed.selectedBranch === "string" ? parsed.selectedBranch : "";
     parsed.branchesLoaded = parsed.branchesLoaded === true && parsed.branches.length > 0;
-    parsed.transfers = []; parsed.transfersLoaded = false; // STEP 37e-2: read again from the server
+    parsed.transfers = []; parsed.transfersLoaded = false; parsed.transfersFailed = false; // STEP 37e-2: read again from the server
     return parsed;
   } catch {
     return emptyDb();
@@ -765,7 +773,7 @@ const listeners = new Set<() => void>();
 function sanitizeForPersist(state: DB): DB {
   return {
     ...state,
-    transfers: [], transfersLoaded: false, // STEP 37e-2: not kept on the device
+    transfers: [], transfersLoaded: false, transfersFailed: false, // STEP 37e-2: not kept on the device
     controlledDispense: state.controlledDispense.map((d) =>
       d.syncStatus === "synced" || d.syncStatus === undefined
         ? { ...d, patientName: "[synced — see cloud record]", patientPhone: undefined, prescriber: "[synced — see cloud record]", prescriberRegNo: undefined }
@@ -1003,9 +1011,14 @@ export const store = {
   // Audit Trail; here the screens are updated with its answer.
   async reloadTransfers(): Promise<boolean> {
     const t = await fetchTransfers();
-    if (!t) return false;
-    db.transfers = t; db.transfersLoaded = true;
-    notify();
+    // STEP 37e-3: the Poisons Register says so when they could not be read
+    if (!t) { if (!db.transfersFailed) { db.transfersFailed = true; notify(); } return false; }
+    // STEP 37e-3: the Poisons Register reloads them every 30 seconds: pages
+    // are only told when something changed
+    if (!db.transfersLoaded || db.transfersFailed || JSON.stringify(t) !== JSON.stringify(db.transfers)) {
+      db.transfers = t; db.transfersLoaded = true; db.transfersFailed = false;
+      notify();
+    }
     return true;
   },
   async sendTransfer(fromBranchId: string, toBranchId: string, lines: { productId: string; quantity: number }[], note?: string):
@@ -1762,10 +1775,10 @@ export const store = {
       let changed = false;
       // STEP 37e-2: transfers (sent or received in another branch, on another device)
       if (transfersR) {
-        if (JSON.stringify(transfersR) !== JSON.stringify(db.transfers) || !db.transfersLoaded) {
-          db.transfers = transfersR; db.transfersLoaded = true; changed = true;
+        if (JSON.stringify(transfersR) !== JSON.stringify(db.transfers) || !db.transfersLoaded || db.transfersFailed) {
+          db.transfers = transfersR; db.transfersLoaded = true; db.transfersFailed = false; changed = true;
         }
-      }
+      } else if (wantT && !db.transfersFailed) { db.transfersFailed = true; changed = true; } // STEP 37e-3
       // STEP 37d-2: branches, the ones this person may use, and branch stock
       if (branchR) {
         const before = JSON.stringify([db.branches, db.myBranchIds, db.branchStock, db.selectedBranch]);
@@ -1878,9 +1891,14 @@ export const store = {
         if (!orgId) return { ok: false, error: { message: "Not signed in" } };
         // this device's own unsent entries finish uploading first
         if (this._controlledSync) await this._controlledSync.catch(() => undefined);
-        const { data, error } = await (supabase.from as any)("controlled_dispense")
-          .select("*").eq("organization_id", orgId)
-          .order("at", { ascending: false }).limit(LIVE_REFRESH_ROWS);
+        // STEP 37e-3: controlled drugs moved between branches are lines of the
+        // register too, so the transfers are read again at the same time
+        const [{ data, error }, transfersOk] = await Promise.all([
+          (supabase.from as any)("controlled_dispense")
+            .select("*").eq("organization_id", orgId)
+            .order("at", { ascending: false }).limit(LIVE_REFRESH_ROWS),
+          wantsTransfers() ? this.reloadTransfers() : Promise.resolve(true),
+        ]);
         if (error) return { ok: false, error: { message: error.message, code: error.code } };
         if (db.user?.organizationId !== orgId) return { ok: true }; // signed out meanwhile: change nothing
         const merged = mergeNewestById(db.controlledDispense, (data || []).map(rowToControlled), (c) => c.at, Number.POSITIVE_INFINITY);
@@ -1889,6 +1907,7 @@ export const store = {
           db.controlledDispense = merged;
           persist(); // saves it and tells every page
         }
+        if (!transfersOk) return { ok: false, error: { message: "The transfers between branches could not be loaded" } }; // STEP 37e-3
         return { ok: true };
       } catch (e: any) {
         return { ok: false, error: { message: e?.message || "Network error" } };
@@ -2804,4 +2823,76 @@ export function useTransfers() {
     const waiting = list.filter((t) => canReceive(t) && (!cur || t.toBranchId === cur.id));
     return { list, loaded, waiting, canSendFrom, canReceive, canCancel, name };
   }, [transfers, loaded, role, myIds, b]);
+}
+
+// STEP 37e-3: controlled drugs moved between branches, as lines of each
+// branch's Poisons Register. Only a transfer's controlled lines count.
+//   out  in the sending branch's register from the moment it is sent (the
+//        stock has left); a cancelled transfer stays, marked as returned
+//   in   in the receiving branch's register once received, with the quantity
+//        that arrived (a shortage is shown on both lines)
+export type RegisterTransferLine = {
+  key: string;
+  transferId: string;
+  number: number;
+  branchId: string;             // whose register the line is in
+  direction: "out" | "in";
+  otherBranchId: string;        // sent to / received from
+  at: string;                   // when sent (out) or received (in)
+  productId: string;
+  productName: string;
+  batch?: string;
+  expiry?: string;
+  qty: number;                  // sent (out) or arrived (in)
+  qtySent: number;
+  qtyReceived: number | null;
+  status: TransferStatus;
+  sentByName?: string;
+  receivedByName?: string;
+  receivedAt?: string;
+  receiveNote?: string;
+  cancelledByName?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
+};
+export function registerTransferLines(list: StockTransfer[]): RegisterTransferLine[] {
+  const lines: RegisterTransferLine[] = [];
+  for (const t of list) {
+    for (const i of t.items) {
+      if (!i.controlled) continue;
+      const base = {
+        transferId: t.id, number: t.number, productId: i.productId, productName: i.productName, batch: i.batch, expiry: i.expiry,
+        qtySent: i.qtySent, qtyReceived: i.qtyReceived, status: t.status, sentByName: t.sentByName, receivedByName: t.receivedByName,
+        receivedAt: t.receivedAt, receiveNote: t.receiveNote, cancelledByName: t.cancelledByName, cancelledAt: t.cancelledAt, cancelReason: t.cancelReason,
+      };
+      lines.push({ ...base, key: `${t.id}:${i.productId}:out`, branchId: t.fromBranchId, direction: "out", otherBranchId: t.toBranchId, at: t.sentAt, qty: i.qtySent });
+      if (t.status === "received" && t.receivedAt) {
+        lines.push({ ...base, key: `${t.id}:${i.productId}:in`, branchId: t.toBranchId, direction: "in", otherBranchId: t.fromBranchId, at: t.receivedAt, qty: i.qtyReceived ?? 0 });
+      }
+    }
+  }
+  // newest first, like the dispensing log
+  return lines.sort((a, b) => (b.at || "").localeCompare(a.at || "") || b.number - a.number || a.productName.localeCompare(b.productName) || a.direction.localeCompare(b.direction));
+}
+// wanted: the register shows transfers (the Owner and Pharmacists of a pharmacy
+// with more than one branch; never an API client, which cannot transfer);
+// loaded: false until they have been read (the Inspection PDF waits for it);
+// failed: the last attempt to read them failed;
+// onTheWay: controlled transfers sent to the branch shown, not received yet
+export function useRegisterTransfers() {
+  const transfers = useStore((s) => s.transfers);
+  const loaded = useStore((s) => s.transfersLoaded);
+  const failed = useStore((s) => s.transfersFailed);
+  const role = useStore((s) => s.user?.memberRole);
+  const isApiClient = useStore((s) => s.user?.isApiClient === true);
+  const branchCount = useStore((s) => s.branches.length);
+  const scope = useBranchScope();
+  return useMemo(() => {
+    const wanted = (role === "Owner" || role === "Pharmacist") && branchCount > 1 && !isApiClient;
+    const lines = wanted ? registerTransferLines(transfers).filter((l) => scope.inScope(l.branchId)) : [];
+    const onTheWay = wanted
+      ? transfers.filter((t) => t.status === "in_transit" && t.items.some((i) => i.controlled) && scope.inScope(t.toBranchId)).length
+      : 0;
+    return { wanted, loaded, failed, lines, onTheWay };
+  }, [transfers, loaded, failed, role, isApiClient, branchCount, scope]);
 }
