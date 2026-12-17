@@ -9,9 +9,10 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { store, useStore, useBranchProducts, useBranchDispenses, useBranchSales, useBranchScope } from "@/lib/store"; // STEP 37d-3b: + branch
+import { useBranch, useRegisterTransfers, transferLabel, type RegisterTransferLine } from "@/lib/store"; // STEP 37e-3
 import { NGN } from "@/lib/format";
 import { format } from "date-fns";
-import { ShieldAlert, ClipboardPlus, FileDown, ShieldCheck, PackagePlus, Lock, RefreshCw, Building2 } from "lucide-react"; // STEP 36j: + RefreshCw; STEP 37d-3b: + Building2
+import { ShieldAlert, ClipboardPlus, FileDown, ShieldCheck, PackagePlus, Lock, RefreshCw, Building2, ArrowLeftRight, Truck } from "lucide-react"; // STEP 36j: + RefreshCw; STEP 37d-3b: + Building2; STEP 37e-3: + ArrowLeftRight, Truck
 import { toast } from "sonner";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -103,6 +104,21 @@ const STICKY_TD = "sticky left-0 z-10 bg-card group-hover:bg-muted shadow-[inset
 const pdfNGN = (n: number) =>
   "NGN " + (Number(n) || 0).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+// STEP 37e-3: controlled drugs moved between the pharmacy's branches are lines
+// of each branch's register: "Sent to" in the sending branch (from the moment
+// the stock left; a cancelled transfer stays, marked as back in stock) and
+// "Received from" in the receiving branch once received, with what arrived.
+// A shortage shows on both lines. See useRegisterTransfers (store.ts).
+const shortOf = (l: RegisterTransferLine): number =>
+  l.status === "received" && l.qtyReceived !== null ? Math.max(0, l.qtySent - l.qtyReceived) : 0;
+const transferStatusText = (l: RegisterTransferLine, datePattern: string): string =>
+  l.status === "in_transit" ? "On the way"
+    : l.status === "cancelled" ? `Cancelled${isValidDate(l.cancelledAt) ? `, back in stock ${lagosFormat(l.cancelledAt, datePattern)}` : ""}`
+    : shortOf(l) > 0 ? `Received, ${shortOf(l)} short` : "Received";
+// the reason that goes with the status: why it was short, or why it was cancelled
+const transferWhy = (l: RegisterTransferLine): string =>
+  l.status === "cancelled" ? (l.cancelReason || "") : shortOf(l) > 0 ? (l.receiveNote || "") : "";
+
 // STEP 20f: an email used as a name (no spaces) is broken before "@" so it
 // wraps cleanly in the PDF instead of splitting mid-word.
 const pdfPerson = (s?: string | null) =>
@@ -119,6 +135,9 @@ export default function Poisons() {
   const dispenses = useBranchDispenses();
   const scope = useBranchScope();
   const prem = scope.premises;
+  const transfers = useRegisterTransfers(); // STEP 37e-3
+  const { branches } = useBranch(); // STEP 37e-3: the other branch's PCN licence on the PDF
+  const settings = useStore((s) => s.settings);
   const withBranch = scope.multi || scope.showBranch; // the pharmacy has (or had) several branches
   const fileTag = scope.label ? "-" + scope.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") : "";
   const user = useStore((s) => s.user);
@@ -135,6 +154,14 @@ export default function Poisons() {
   // have not reached PharmaGuard yet (their own, so they can see them sync).
   // Exports and "Manage drugs" are for the Owner and Pharmacists.
   const canSeeLog = canReadRegisterLog(role);
+  // STEP 37e-3: transfers between branches, for those who see the log
+  const showTransfers = canSeeLog && transfers.wanted;
+  const moves = showTransfers ? transfers.lines : [];
+  const moveText = (l: RegisterTransferLine) => `${l.direction === "out" ? "Sent to" : "Received from"} ${scope.branchName(l.otherBranchId)}`;
+  const licenceOf = (id: string) => {
+    const b = branches.find((x) => x.id === id);
+    return b?.premiseLicense || (b?.isMain ? settings.premiseLicense : "") || "";
+  };
   // STEP 36j: an API client's products are managed by its own system through
   // the API (Inventory is view-only there), so no "Manage drugs" button
   const isApiClient = user?.isApiClient === true;
@@ -177,10 +204,37 @@ export default function Poisons() {
     a.click();
   };
 
+  // STEP 37e-3: the transfer lines in their own CSV (the dispensing log's CSV is unchanged)
+  const exportTransfersCsv = () => {
+    const rows = [
+      ["Date", "Movement", "Other branch PCN licence", "Transfer", "Drug", "Batch", "Expiry", "Qty", "Qty sent", "Qty received", "Sent by", "Received by", "Status", "Reason / note", ...(scope.showBranch ? ["Branch"] : [])].join(","),
+      ...moves.map((l) => [
+        lagosFormat(l.at, "yyyy-MM-dd HH:mm"), moveText(l), licenceOf(l.otherBranchId), transferLabel(l.number), l.productName, l.batch || "", l.expiry || "",
+        l.qty, l.qtySent, l.qtyReceived ?? "", l.sentByName || "", l.receivedByName || "",
+        transferStatusText(l, "yyyy-MM-dd HH:mm"), transferWhy(l),
+        ...(scope.showBranch ? [scope.branchName(l.branchId)] : []),
+      ].map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")),
+    ].join("\n");
+    const blob = new Blob([rows], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `controlled-transfers${fileTag}-${format(lagosDate(new Date()), "yyyy-MM-dd")}.csv`;
+    a.click();
+  };
+
   const exportInspectionPdf = () => {
     // STEP 37d-3b: the register is kept per branch (each its own premises and licence)
     if (scope.multi && scope.all) {
       toast.error("Each branch keeps its own Poisons Register. Choose the branch at the top of the screen first, then print its Inspection PDF.", { duration: 8000 });
+      return;
+    }
+    // STEP 37e-3: the register includes the controlled drugs moved between
+    // branches, so it is not printed before they have been read
+    if (showTransfers && !transfers.loaded) {
+      toast.error(transfers.failed
+        ? "The transfers between branches could not be loaded, so the register is not complete. Check the internet connection, press Refresh, then try again."
+        : "The transfers between branches are still loading, so the register is not complete yet. Try again in a moment.", { duration: 8000 });
+      void store.reloadTransfers();
       return;
     }
     // STEP 20f: landscape A4 (like the NAFDAC Disposal Inventory). The
@@ -202,7 +256,7 @@ export default function Poisons() {
     doc.text("POISONS REGISTER / CONTROLLED DRUGS LOG", pageW / 2, 36 + br, { align: "center" });
     doc.setFontSize(8); doc.setFont("helvetica", "normal");
     doc.text("Statutory record per Pharmacists Council of Nigeria (PCN) & NDLEA requirements", pageW / 2, 41 + br, { align: "center" });
-    doc.text(`Generated: ${format(lagosDate(new Date()), "dd MMM yyyy HH:mm")} (Lagos time, WAT)  ·  Total entries: ${dispenses.length}  ·  Controlled SKUs: ${onHand.length}`, pageW / 2, 46 + br, { align: "center" });
+    doc.text(`Generated: ${format(lagosDate(new Date()), "dd MMM yyyy HH:mm")} (Lagos time, WAT)  ·  Total entries: ${dispenses.length}${showTransfers ? `  ·  Transfer lines: ${moves.length}` : ""}  ·  Controlled SKUs: ${onHand.length}`, pageW / 2, 46 + br, { align: "center" }); // STEP 37e-3: + transfer lines
 
     // STEP 31c: the statutory dispensing log comes first (it is the register
     // itself), then the controlled stock on hand. Same two tables as before,
@@ -262,9 +316,40 @@ export default function Poisons() {
       y = ny + note.length * 3 + 6;
     }
 
+    // STEP 37e-3: 2. controlled drugs moved between this branch and the others
+    if (showTransfers) {
+      if (y > pageH - 50) { doc.addPage(); y = 20; }
+      doc.setFontSize(11); doc.setFont("helvetica", "bold");
+      doc.text("2. Controlled drugs moved between branches", 14, y); y += 2;
+      autoTable(doc, {
+        startY: y, styles: { fontSize: 7.5, cellPadding: 1.5, overflow: "linebreak" }, headStyles: { fillColor: [180, 50, 50] },
+        rowPageBreak: "avoid",
+        columnStyles: {
+          0: { cellWidth: 17 }, 1: { cellWidth: 16 }, 2: { cellWidth: 38 }, 4: { cellWidth: 22 }, 5: { cellWidth: 17 },
+          6: { cellWidth: 10, halign: "right" }, 7: { cellWidth: 26 }, 8: { cellWidth: 26 }, 9: { cellWidth: 36 },
+        },
+        head: [["Date", "Transfer", "Sent to / Received from", "Drug", "Batch", "Expiry", "Qty", "Sent by", "Received by", "Status"]],
+        body: moves.length === 0 ? [["—", "—", "No controlled drugs moved between branches", "—", "—", "—", "—", "—", "—", "—"]] :
+          moves.map((l) => {
+            const why = transferWhy(l);
+            const other = licenceOf(l.otherBranchId);
+            return [
+              isValidDate(l.at) ? `${format(lagosDate(l.at), "dd-MM-yy")}\n${format(lagosDate(l.at), "HH:mm")}` : "—",
+              transferLabel(l.number),
+              `${moveText(l)}${other ? `\nPCN: ${other}` : ""}`,
+              l.productName, l.batch || "—", l.expiry || "No expiry",
+              l.direction === "in" && l.qtyReceived !== l.qtySent ? `${l.qty}\nof ${l.qtySent}` : String(l.qty),
+              pdfPerson(l.sentByName), l.status === "cancelled" ? `Cancelled by\n${pdfPerson(l.cancelledByName)}` : pdfPerson(l.receivedByName),
+              `${transferStatusText(l, "dd-MM-yy")}${why ? `\n${why}` : ""}`,
+            ];
+          }),
+      });
+      y = (doc as any).lastAutoTable.finalY + 8;
+    }
+
     if (y > pageH - 50) { doc.addPage(); y = 20; }
     doc.setFontSize(11); doc.setFont("helvetica", "bold");
-    doc.text("2. Controlled substances on hand", 14, y); y += 2;
+    doc.text(`${showTransfers ? 3 : 2}. Controlled substances on hand`, 14, y); y += 2; // STEP 37e-3: 3 after the transfers
     autoTable(doc, {
       startY: y, styles: { fontSize: 8 }, headStyles: { fillColor: [180, 50, 50] },
       rowPageBreak: "avoid", // STEP 31d
@@ -278,7 +363,9 @@ export default function Poisons() {
 
     if (y > pageH - 35) { doc.addPage(); y = 30; }
     doc.setFontSize(9); doc.setFont("helvetica", "normal");
-    doc.text("Certified true record of controlled drugs dispensed at the above premise.", 14, y); y += 14;
+    doc.text(showTransfers // STEP 37e-3
+      ? "Certified true record of controlled drugs dispensed at, and moved to and from, the above premise."
+      : "Certified true record of controlled drugs dispensed at the above premise.", 14, y); y += 14;
     doc.text("Superintendent Pharmacist: _______________________________", 14, y); y += 8;
     doc.text("PCN Reg No: _______________________   Signature: _______________________   Date: ____________", 14, y);
 
@@ -445,6 +532,112 @@ export default function Poisons() {
           )}
         </CardContent>
       </Card>
+
+      {/* STEP 37e-3: controlled drugs moved between branches (see shortOf above) */}
+      {showTransfers && (
+        <Card className="shadow-card">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
+            <div className="space-y-1">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ArrowLeftRight className="h-4 w-4 text-muted-foreground" />
+                Controlled drugs moved between branches{transfers.loaded ? ` (${moves.length})` : ""}
+              </CardTitle>
+              <p className="text-xs text-muted-foreground">
+                {scope.current ? "Sent from this branch, and received into it." : "Each line is in the register of the branch shown in the Branch column."} Times in Lagos time (WAT).
+              </p>
+            </div>
+            {transfers.loaded && moves.length > 0 && (
+              <Button variant="ghost" size="sm" onClick={exportTransfersCsv}><FileDown className="mr-1.5 h-4 w-4" />Export CSV</Button>
+            )}
+          </CardHeader>
+          <CardContent className="p-0">
+            {transfers.onTheWay > 0 && (
+              <div className="flex items-start gap-2 border-t bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground">
+                <Truck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {transfers.onTheWay === 1 ? "1 transfer with controlled drugs is" : `${transfers.onTheWay} transfers with controlled drugs are`} on the way
+                  {scope.current ? " to this branch" : ""}. {scope.current
+                    ? `${transfers.onTheWay === 1 ? "It is" : "They are"} added here when received (Transfers page).`
+                    : `${transfers.onTheWay === 1 ? "It is" : "Each is"} added to the receiving branch's register when received (Transfers page).`}
+                </span>
+              </div>
+            )}
+            <Table containerClassName={SCROLL_BOX}>
+              <TableHeader><TableRow className="hover:bg-transparent">
+                <TableHead className={`${TH} ${STICKY_TH}`}>Date</TableHead>
+                {scope.showBranch && <TableHead className={TH}>Branch</TableHead>}
+                <TableHead className={TH}>Sent to / Received from</TableHead>
+                <TableHead className={TH}>Drug</TableHead>
+                <TableHead className={TH}>Batch</TableHead>
+                <TableHead className={`${TH} text-right`}>Qty</TableHead>
+                <TableHead className={TH}>Sent by / Received by</TableHead>
+                <TableHead className={TH}>Status</TableHead>
+              </TableRow></TableHeader>
+              <TableBody>
+                {(!transfers.loaded || moves.length === 0) && (
+                  <TableRow><TableCell colSpan={7 + (scope.showBranch ? 1 : 0)} className="py-8 text-center text-sm text-muted-foreground">
+                    {!transfers.loaded
+                      ? (transfers.failed ? "Could not load the transfers between branches. Check the internet connection and press Refresh." : "Loading the transfers between branches…")
+                      : "No controlled drugs have been moved between branches yet"}
+                  </TableCell></TableRow>
+                )}
+                {transfers.loaded && moves.map((l) => {
+                  const short = shortOf(l);
+                  const why = transferWhy(l);
+                  return (
+                    <TableRow key={l.key} className="group hover:bg-muted">
+                      <TableCell className={`${TD} ${STICKY_TD} whitespace-nowrap text-xs`}>
+                        {isValidDate(l.at) ? (
+                          <>
+                            <div className="font-medium">{lagosFormat(l.at, "dd MMM yyyy")}</div>
+                            <div className="text-muted-foreground">{lagosFormat(l.at, "HH:mm")}</div>
+                          </>
+                        ) : "—"}
+                      </TableCell>
+                      {scope.showBranch && <TableCell className={`${TD} whitespace-nowrap text-xs`}>{scope.branchName(l.branchId)}</TableCell>}
+                      <TableCell className={`${TD} text-xs`}>
+                        <div className="min-w-[8.5rem]">
+                          <div className="font-medium">{l.direction === "out" ? "Sent to" : "Received from"}</div>
+                          <div>{scope.branchName(l.otherBranchId)}</div>
+                          <div className="font-mono text-[11px] text-muted-foreground">{transferLabel(l.number)}</div>
+                        </div>
+                      </TableCell>
+                      <TableCell className={`${TD} text-sm font-medium text-destructive`}><div className="min-w-[9rem] max-w-[15rem]">{l.productName}</div></TableCell>
+                      <TableCell className={`${TD} whitespace-nowrap font-mono text-xs`}>{l.batch || "—"}</TableCell>
+                      <TableCell className={`${TD} whitespace-nowrap text-right`}>
+                        <span className="font-medium">{l.qty}</span>
+                        {l.direction === "in" && l.qtyReceived !== l.qtySent && <div className="text-[11px] text-muted-foreground">of {l.qtySent} sent</div>}
+                      </TableCell>
+                      <TableCell className={`${TD} text-xs`}>
+                        <div className="min-w-[9rem]">
+                          <div><span className="text-muted-foreground">Sent: </span>{l.sentByName || "—"}</div>
+                          {l.status === "received" && <div><span className="text-muted-foreground">Received: </span>{l.receivedByName || "—"}</div>}
+                          {l.status === "cancelled" && <div className="text-muted-foreground">Cancelled: {l.cancelledByName || "—"}</div>}
+                        </div>
+                      </TableCell>
+                      <TableCell className={`${TD} text-xs`}>
+                        <div className="min-w-[9rem]">
+                          {l.status === "in_transit"
+                            ? <Badge variant="outline" className="border-warning text-warning">On the way</Badge>
+                            : l.status === "cancelled"
+                            ? <>
+                                <Badge variant="outline" className="text-muted-foreground">Cancelled</Badge>
+                                {isValidDate(l.cancelledAt) && <div className="mt-1 text-[11px] text-muted-foreground">Back in stock {lagosFormat(l.cancelledAt, "dd MMM yyyy HH:mm")}</div>}
+                              </>
+                            : short > 0
+                            ? <Badge variant="outline" className="border-destructive text-destructive">{transferStatusText(l, "dd MMM")}</Badge>
+                            : <Badge variant="outline" className="border-success text-success">Received</Badge>}
+                          {why && <div className="mt-1 max-w-[14rem] text-[11px] text-muted-foreground">{why}</div>}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
 
       <Card className="shadow-card border-l-4 border-l-destructive">
         <CardHeader className="pb-3">
