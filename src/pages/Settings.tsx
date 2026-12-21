@@ -122,9 +122,13 @@ export default function Settings() {
   // STEP 37d-4: the address, phone and licence are also the Main branch's: when
   // they are changed in Settings → Branches, this tab shows the new ones (so
   // saving this tab later does not put the old ones back)
+  // STEP 37e-4b: the same for the Pharmacist-in-Charge (the Main branch's Superintendent Pharmacist)
   useEffect(() => {
     setDraft((d) => ({ ...d, address: settings.address, phone: settings.phone, premiseLicense: settings.premiseLicense ?? "" }));
   }, [settings.address, settings.phone, settings.premiseLicense]);
+  useEffect(() => {
+    setDraft((d) => ({ ...d, ownerName: settings.ownerName ?? "" }));
+  }, [settings.ownerName]);
 
   const uploadLogo = async (file: File | undefined) => {
     if (!file) return;
@@ -239,13 +243,15 @@ export default function Settings() {
                     <User className="h-4 w-4 text-primary" /> Pharmacist-in-Charge
                   </div>
                   <p className="text-xs text-muted-foreground">Photo of the pharmacy owner / superintendent pharmacist. Appears top-right of the app header.</p>
+                  {/* STEP 37e-4b */}
+                  <p className="text-xs text-muted-foreground">The name is also the Main branch's Superintendent Pharmacist (Branches tab), printed on its Inspection PDF.</p>
                   <div className="flex items-center gap-4">
                     {draft.ownerPhoto
                       ? <img src={draft.ownerPhoto} alt="owner" className="h-24 w-24 shrink-0 rounded-full object-cover border" />
                       : <div className="flex h-24 w-24 shrink-0 items-center justify-center rounded-full border bg-muted text-muted-foreground"><User className="h-8 w-8" /></div>
                     }
                     <div className="min-w-0 flex-1 space-y-2">
-                      <Input placeholder="Pharmacist name" value={draft.ownerName || ""} onChange={(e) => setDraft({ ...draft, ownerName: e.target.value })} />
+                      <Input placeholder="Pharmacist name" maxLength={120} value={draft.ownerName || ""} onChange={(e) => setDraft({ ...draft, ownerName: e.target.value })} /> {/* STEP 37e-4b: at most 120, as in Branches */}
                       <input ref={ownerRef} type="file" accept="image/*" className="hidden" onChange={(e) => uploadOwnerPhoto(e.target.files?.[0])} />
                       <div className="flex flex-wrap gap-2">
                         <Button type="button" size="sm" variant="outline" onClick={() => ownerRef.current?.click()}>
@@ -1580,12 +1586,13 @@ function TeamTab({ organizationName }: { organizationName: string }) {
 // and its address, phone and licence are the pharmacy's (Pharmacy Details).
 // The database checks every change and records it in the Audit Trail.
 type BranchStaff = { id: string; role: string; status: string; label: string };
-const emptyBranchForm: BranchDetails = { name: "", address: "", phone: "", premiseLicense: "" };
+const emptyBranchForm: BranchDetails = { name: "", address: "", phone: "", premiseLicense: "", pharmacistName: "", pharmacistRegNo: "" }; // STEP 37e-4b: + pharmacist
 
 function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoToTeam: () => void }) {
   const b = useBranch();
   const plan = usePlan();
   const user = useStore((s) => s.user);
+  const settings = useStore((s) => s.settings); // STEP 37e-4b: the Main branch's pharmacist
   const organizationId = user?.organizationId ?? "";
   const limit = plan.branchLimit; // open branches the plan allows, the Main branch included (-1 = no limit)
   const openCount = b.branches.filter((x) => x.status === "open").length;
@@ -1625,7 +1632,9 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
     !links.some((l) => l.membership_id === m.id && l.branch_id !== branchId && b.branches.some((x) => x.id === l.branch_id && x.status === "open")));
 
   const openForm = (br: Branch | null) => setEditing(br
-    ? { id: br.id, isMain: br.isMain, form: { name: br.name, address: br.address ?? "", phone: br.phone ?? "", premiseLicense: br.premiseLicense ?? "" } }
+    ? { id: br.id, isMain: br.isMain, form: { name: br.name, address: br.address ?? "", phone: br.phone ?? "", premiseLicense: br.premiseLicense ?? "",
+        // STEP 37e-4b: the Main branch's pharmacist is the pharmacy's Pharmacist-in-Charge
+        pharmacistName: (br.isMain ? settings.ownerName ?? br.pharmacistName : br.pharmacistName) ?? "", pharmacistRegNo: br.pharmacistRegNo ?? "" } }
     : { id: null, isMain: false, form: { ...emptyBranchForm } });
 
   const save = async () => {
@@ -1691,7 +1700,7 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-sm font-medium"><Store className="h-4 w-4 text-primary" /> Branches</div>
               <p className="mt-1 text-xs text-muted-foreground">
-                Each branch is its own premises: its own address, phone and PCN premises licence (printed on its receipts, Poisons Register and inspection reports), its own stock and its own staff.
+                Each branch is its own premises: its own address, phone, PCN premises licence and Superintendent Pharmacist (printed on its receipts, Poisons Register and inspection reports), its own stock and its own staff.
               </p>
               <p className="mt-1 text-xs text-muted-foreground">{limitText}</p>
             </div>
@@ -1722,6 +1731,8 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
         {b.branches.map((br) => {
           const people = staffOf(br.id);
           const closed = br.status === "closed";
+          // STEP 37e-4b: the Main branch's pharmacist is the pharmacy's Pharmacist-in-Charge
+          const pharmacist = (br.isMain ? settings.ownerName?.trim() || br.pharmacistName : br.pharmacistName) || "";
           return (
             <Card key={br.id} className={`shadow-card ${closed ? "opacity-70" : ""}`}>
               <CardContent className="space-y-2 p-4">
@@ -1740,6 +1751,13 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
                       ? <span>PCN premises licence: <span className="font-medium text-foreground">{br.premiseLicense}</span></span>
                       : <span className="text-amber-600 dark:text-amber-400">No PCN premises licence yet: add it, it prints on this branch's receipts, register and reports</span>}
                   </p>
+                  {/* STEP 37e-4b: the branch's Superintendent Pharmacist */}
+                  <p className="flex items-start gap-1.5">
+                    <User className="mt-px h-3.5 w-3.5 shrink-0" />
+                    {pharmacist
+                      ? <span>Superintendent Pharmacist: <span className="font-medium text-foreground">{pharmacist}</span>{br.pharmacistRegNo ? <> · PCN Reg No: <span className="font-medium text-foreground">{br.pharmacistRegNo}</span></> : " · no PCN Reg No yet"}</span>
+                      : <span className="text-amber-600 dark:text-amber-400">No Superintendent Pharmacist yet: add the pharmacist in charge of this branch, it prints on its Poisons Register</span>}
+                  </p>
                   <p className="flex items-start gap-1.5">
                     <Users className="mt-px h-3.5 w-3.5 shrink-0" />
                     <span>
@@ -1749,7 +1767,7 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
                       {" "}<button type="button" className="text-primary underline-offset-2 hover:underline" onClick={onGoToTeam}>Change in Team</button>
                     </span>
                   </p>
-                  {br.isMain && <p className="pl-5">Its address, phone and licence are also your pharmacy's (Pharmacy Details). It always stays open.</p>}
+                  {br.isMain && <p className="pl-5">Its address, phone, licence and Superintendent Pharmacist are also your pharmacy's (Pharmacy Details: Pharmacist-in-Charge). It always stays open.</p>} {/* STEP 37e-4b: + pharmacist */}
                   {closed && <p className="pl-5">Closed: its sales, Poisons Register and stock are kept. Nobody can sell from it or change its stock until it is reopened.</p>}
                 </div>
                 <div className="flex flex-wrap gap-2 pt-1">
@@ -1771,7 +1789,8 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
 
       {/* add a branch / change a branch's details */}
       <Dialog open={!!editing} onOpenChange={(o) => { if (!o && !saving) setEditing(null); }}>
-        <DialogContent className="max-w-lg">
+        {/* STEP 37e-4b: taller with the pharmacist's fields, so it scrolls on a short phone screen */}
+        <DialogContent className="max-h-[90vh] max-w-lg grid-cols-[minmax(0,1fr)] overflow-y-auto">
           <DialogHeader><DialogTitle>{editing?.id ? `Edit ${editing.form.name || "branch"}` : "Add a branch"}</DialogTitle></DialogHeader>
           {editing && (
             <div className="space-y-3">
@@ -1789,12 +1808,21 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
                   <Input value={editing.form.premiseLicense} maxLength={100}
                     onChange={(e) => setEditing({ ...editing, form: { ...editing.form, premiseLicense: e.target.value } })} /></div>
               </div>
+              {/* STEP 37e-4b: the pharmacist in charge of this branch */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div><Label>Superintendent Pharmacist</Label>
+                  <Input value={editing.form.pharmacistName} maxLength={120} placeholder="e.g. Pharm. Bola Adewale"
+                    onChange={(e) => setEditing({ ...editing, form: { ...editing.form, pharmacistName: e.target.value } })} /></div>
+                <div><Label>Their PCN Reg No</Label>
+                  <Input value={editing.form.pharmacistRegNo} maxLength={40}
+                    onChange={(e) => setEditing({ ...editing, form: { ...editing.form, pharmacistRegNo: e.target.value } })} /></div>
+              </div>
               <p className="text-xs text-muted-foreground">
                 {editing.isMain
-                  ? "These are also your pharmacy's address, phone and licence (Pharmacy Details): changing them here changes them there too."
+                  ? "These are also your pharmacy's address, phone, licence and Pharmacist-in-Charge (Pharmacy Details): changing them here changes them there too."
                   : editing.id
-                  ? "The licence prints on this branch's receipts, Poisons Register and inspection reports."
-                  : "Each branch needs its own PCN premises licence. You can add it now or later. After adding the branch, choose its staff in the Team tab; its stock starts at 0."}
+                  ? "The licence prints on this branch's receipts, Poisons Register and inspection reports; the Superintendent Pharmacist (the pharmacist in charge of this branch) on its Poisons Register."
+                  : "Each branch needs its own PCN premises licence and its own Superintendent Pharmacist. You can add them now or later. After adding the branch, choose its staff in the Team tab; its stock starts at 0."}
               </p>
             </div>
           )}
