@@ -250,7 +250,8 @@ export default function Poisons() {
     doc.setFontSize(9); doc.setFont("helvetica", "normal");
     if (scope.current) { doc.setFont("helvetica", "bold"); doc.text(`Branch: ${prem.branchName}`, pageW / 2, 22, { align: "center" }); doc.setFont("helvetica", "normal"); }
     doc.text(prem.address || "", pageW / 2, 22 + br, { align: "center" });
-    doc.text(`Tel: ${prem.phone || "—"}  ·  PCN Premise License: ${prem.premiseLicense || "—"}`, pageW / 2, 27 + br, { align: "center" });
+    // STEP 37e-4b: + the premises' Superintendent Pharmacist (PCN: the name is displayed in the premises)
+    doc.text(`Tel: ${prem.phone || "—"}  ·  PCN Premise License: ${prem.premiseLicense || "—"}  ·  Superintendent Pharmacist: ${prem.pharmacistName || "—"}${prem.pharmacistRegNo ? ` (PCN Reg No ${prem.pharmacistRegNo})` : ""}`, pageW / 2, 27 + br, { align: "center" });
 
     doc.setFontSize(13); doc.setFont("helvetica", "bold");
     doc.text("POISONS REGISTER / CONTROLLED DRUGS LOG", pageW / 2, 36 + br, { align: "center" });
@@ -366,8 +367,9 @@ export default function Poisons() {
     doc.text(showTransfers // STEP 37e-3
       ? "Certified true record of controlled drugs dispensed at, and moved to and from, the above premise."
       : "Certified true record of controlled drugs dispensed at the above premise.", 14, y); y += 14;
-    doc.text("Superintendent Pharmacist: _______________________________", 14, y); y += 8;
-    doc.text("PCN Reg No: _______________________   Signature: _______________________   Date: ____________", 14, y);
+    // STEP 37e-4b: the branch's Superintendent Pharmacist and PCN number when known (Settings → Branches)
+    doc.text(`Superintendent Pharmacist: ${prem.pharmacistName || "_______________________________"}`, 14, y); y += 8;
+    doc.text(`PCN Reg No: ${prem.pharmacistRegNo || "_______________________"}   Signature: _______________________   Date: ____________`, 14, y);
 
     const pages = doc.getNumberOfPages();
     for (let i = 1; i <= pages; i++) {
@@ -404,6 +406,12 @@ export default function Poisons() {
             ) : (
               <p className="mt-1 text-xs text-muted-foreground">
                 Premise: <span className="font-medium">{prem.name}{scope.current ? ` — ${prem.branchName}` : ""}</span> · License: {prem.premiseLicense || "—"}
+              </p>
+            )}
+            {/* STEP 37e-4b: the premises' Superintendent Pharmacist (Settings → Branches) */}
+            {!(scope.multi && scope.all) && (
+              <p className="text-xs text-muted-foreground">
+                Superintendent Pharmacist: <span className="font-medium">{prem.pharmacistName || "—"}</span>{prem.pharmacistRegNo ? ` · PCN Reg No ${prem.pharmacistRegNo}` : ""}
               </p>
             )}
           </div>
