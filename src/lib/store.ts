@@ -197,6 +197,11 @@ export type Branch = {
   address?: string;
   phone?: string;
   premiseLicense?: string;
+  // STEP 37e-4b: the branch's Superintendent Pharmacist (the pharmacist in
+  // charge of the premises) and their PCN registration number. The Main
+  // branch's pharmacist is the pharmacy's Pharmacist-in-Charge (settings.ownerName).
+  pharmacistName?: string;
+  pharmacistRegNo?: string;
 };
 export type BranchStock = {
   quantity: number;
@@ -440,7 +445,8 @@ function withTimeout<T>(promise: PromiseLike<T>, ms: number): Promise<T> {
 }
 
 // STEP 37d-4: a branch's details as the Owner types them (Settings → Branches)
-export type BranchDetails = { name: string; address?: string; phone?: string; premiseLicense?: string };
+// STEP 37e-4b: + the Superintendent Pharmacist (name, PCN registration number)
+export type BranchDetails = { name: string; address?: string; phone?: string; premiseLicense?: string; pharmacistName?: string; pharmacistRegNo?: string };
 // STEP 37d-4: runs one branch change. With no answer from the server it is not
 // known whether the change was made, so the branches are read again and the
 // Owner is asked to check the list before trying again (never to repeat it blindly).
@@ -466,6 +472,7 @@ function rowToBranch(r: any): Branch {
   return {
     id: r.id, name: r.name, isMain: r.is_main === true, status: r.status === "closed" ? "closed" : "open",
     address: r.address || undefined, phone: r.phone || undefined, premiseLicense: r.premise_license || undefined,
+    pharmacistName: r.pharmacist_name || undefined, pharmacistRegNo: r.pharmacist_reg_no || undefined, // STEP 37e-4b
   };
 }
 function rowToBranchStock(r: any): BranchStock {
@@ -488,7 +495,7 @@ const BRANCH_MAX_PAGES = 50;
 async function fetchBranchData(orgId: string): Promise<{ branches: Branch[]; myIds: string[]; stock: Record<string, Record<string, BranchStock>> } | null> {
   try {
     const [bR, mR] = await Promise.all([
-      (supabase.from as any)("branches").select("id, name, is_main, status, address, phone, premise_license")
+      (supabase.from as any)("branches").select("id, name, is_main, status, address, phone, premise_license, pharmacist_name, pharmacist_reg_no") // STEP 37e-4b: + pharmacist
         .eq("organization_id", orgId).order("is_main", { ascending: false }).order("name"),
       (supabase.rpc as any)("my_branch_ids"),
     ]);
@@ -1141,6 +1148,7 @@ export const store = {
     return branchCall(async () => {
       const { data, error } = await (supabase.rpc as any)("create_branch", {
         p_name: b.name.trim(), p_address: b.address?.trim() || null, p_phone: b.phone?.trim() || null, p_premise_license: b.premiseLicense?.trim() || null,
+        p_pharmacist_name: b.pharmacistName?.trim() || null, p_pharmacist_reg_no: b.pharmacistRegNo?.trim() || null, // STEP 37e-4b
       });
       if (error) return { ok: false, error: error.message || "The branch was not added" };
       await this.reloadBranches();
@@ -1151,11 +1159,16 @@ export const store = {
     return branchCall(async () => {
       const { error } = await (supabase.rpc as any)("update_branch", {
         p_branch_id: id, p_name: b.name.trim(), p_address: b.address?.trim() || null, p_phone: b.phone?.trim() || null, p_premise_license: b.premiseLicense?.trim() || null,
+        // STEP 37e-4b: the pharmacist as typed ("" removes it; left out = kept as it is)
+        p_pharmacist_name: b.pharmacistName === undefined ? null : b.pharmacistName.trim(),
+        p_pharmacist_reg_no: b.pharmacistRegNo === undefined ? null : b.pharmacistRegNo.trim(),
       });
       if (error) return { ok: false, error: error.message || "The branch details were not saved" };
       // the Main branch's address, phone and licence are the pharmacy's (the database changed both)
       if (db.branches.find((x) => x.id === id)?.isMain) {
-        db.settings = { ...db.settings, address: b.address?.trim() || "", phone: b.phone?.trim() || "", premiseLicense: b.premiseLicense?.trim() || "" };
+        db.settings = { ...db.settings, address: b.address?.trim() || "", phone: b.phone?.trim() || "", premiseLicense: b.premiseLicense?.trim() || "",
+          // STEP 37e-4b: and its pharmacist is the pharmacy's Pharmacist-in-Charge
+          ...(b.pharmacistName !== undefined ? { ownerName: b.pharmacistName.trim() } : {}) };
       }
       await this.reloadBranches();
       return { ok: true };
@@ -1351,11 +1364,13 @@ export const store = {
     db.settings = { ...db.settings, ...p };
     // STEP 37d-4: the pharmacy's address, phone and PCN licence are the Main
     // branch's (the database copies them to it); the copy on this device too
-    if (("address" in p || "phone" in p || "premiseLicense" in p) && db.branches.some((b) => b.isMain)) {
+    // STEP 37e-4b: and its Pharmacist-in-Charge is the Main branch's Superintendent Pharmacist
+    if (("address" in p || "phone" in p || "premiseLicense" in p || "ownerName" in p) && db.branches.some((b) => b.isMain)) {
       db.branches = db.branches.map((b) => b.isMain ? { ...b,
         ...("address" in p ? { address: p.address || undefined } : {}),
         ...("phone" in p ? { phone: p.phone || undefined } : {}),
-        ...("premiseLicense" in p ? { premiseLicense: p.premiseLicense || undefined } : {}) } : b);
+        ...("premiseLicense" in p ? { premiseLicense: p.premiseLicense || undefined } : {}),
+        ...("ownerName" in p ? { pharmacistName: p.ownerName?.trim() || undefined } : {}) } : b);
     }
     persist();
     void supabasePush.updateOrgSettings(p);
@@ -2714,7 +2729,10 @@ export function useBranchProducts(opts?: { all?: boolean }): Product[] {
 //   label       "All branches" or the branch's name ("" with one branch)
 //   premises    the name, address, phone and PCN premises licence to print:
 //               the branch's own when one branch of several is shown
-export type BranchPremises = { name: string; branchName: string; address: string; phone: string; premiseLicense: string };
+//               STEP 37e-4b: + its Superintendent Pharmacist and PCN registration
+//               number (the Main branch's name: the pharmacy's Pharmacist-in-Charge)
+export type BranchPremises = { name: string; branchName: string; address: string; phone: string; premiseLicense: string;
+  pharmacistName: string; pharmacistRegNo: string };
 export function useBranchScope() {
   const b = useBranch();
   const settings = useStore((s) => s.settings);
@@ -2727,14 +2745,21 @@ export function useBranchScope() {
     const branchOf = (id?: string | null) => id || mainId;
     const inScope = (id?: string | null) => all || branchOf(id) === current!.id;
     const branchName = (id?: string | null) => names.get(branchOf(id) ?? "") ?? "";
+    const main = b.branches.find((x) => x.isMain); // STEP 37e-4b
     const premises: BranchPremises = multi && current
       ? { name: settings.name, branchName: current.name,
           // the Main branch's details are the pharmacy's; another branch has its own (never the Main licence)
           address: current.address || (current.isMain ? settings.address : "") || "",
           phone: current.phone || (current.isMain ? settings.phone : "") || "",
-          premiseLicense: current.premiseLicense || (current.isMain ? settings.premiseLicense : "") || "" }
+          premiseLicense: current.premiseLicense || (current.isMain ? settings.premiseLicense : "") || "",
+          // STEP 37e-4b: never another branch's pharmacist
+          pharmacistName: (current.isMain ? settings.ownerName?.trim() || current.pharmacistName : current.pharmacistName) || "",
+          pharmacistRegNo: current.pharmacistRegNo || "" }
       : { name: settings.name, branchName: multi ? "All branches" : "", address: settings.address || "",
-          phone: settings.phone || "", premiseLicense: settings.premiseLicense || "" };
+          phone: settings.phone || "", premiseLicense: settings.premiseLicense || "",
+          // STEP 37e-4b: one branch: the Main branch's (= the pharmacy's) pharmacist; all branches: none
+          pharmacistName: multi ? "" : (settings.ownerName?.trim() || main?.pharmacistName || ""),
+          pharmacistRegNo: multi ? "" : (main?.pharmacistRegNo || "") };
     return { all, current, multi, showBranch: all && b.loaded && b.branches.length > 1, label: multi ? (current ? current.name : "All branches") : "",
       inScope, branchName, premises };
   }, [b, settings]);
