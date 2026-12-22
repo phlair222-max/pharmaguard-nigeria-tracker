@@ -124,6 +124,7 @@ export type PlanConfig = {
   canApiAccess: boolean;
   canDisposalReport: boolean;
   maxBranches: number; // STEP 37d-4: open branches the plan allows, the Main branch included (-1 = no limit)
+  branchPriceMonthly: number | null; // STEP 37f-3d: monthly price of each open branch beyond maxBranches (null = none sold)
 };
 
 export type ControlledDispense = {
@@ -465,6 +466,32 @@ function isNetworkErrorMessage(msg: string | undefined | null): boolean {
   if (!msg) return true;
   return /fetch|network|timed out|timeout|offline|ENOTFOUND|Failed to fetch/i.test(msg);
 }
+
+// ── STEP 37f-3d: extra branches ──────────────────────────────────────────
+export type ExtraBranchQuote = {
+  included: number;            // open branches the plan includes (-1 = no limit)
+  open: number;                // open now
+  extraNow: number;            // open beyond the plan (charged with the monthly bill)
+  nextIsExtra: boolean;        // one more open branch would be extra
+  sellsExtra: boolean;         // the plan sells extra branches
+  priceMonthly: number | null; // ₦ a month for each extra branch
+  amountKobo: number | null;   // the first payment for one more: the days until the next billing date
+  days: number | null;
+  billingDate: string | null;  // the next billing date (null = none: a full month)
+};
+export type BranchPaymentStart = {
+  status: "activated" | "pending_payment" | "charge_failed" | "no_payment_needed" | "amount_changed" | "error";
+  error?: string;
+  amountKobo?: number;
+  days?: number;
+  billingDate?: string | null;
+  checkout?: { amount: number; metadata: Record<string, unknown> };
+};
+export type BillingSummary = {
+  planKobo: number; extraSeats: number; seatKobo: number;
+  includedBranches: number; openBranches: number; extraBranches: number; branchKobo: number;
+  totalKobo: number; problem: string | null;
+};
 
 // ── STEP 37d-2: branches ─────────────────────────────────────────────────
 const today = () => new Date().toISOString().slice(0, 10);
@@ -1144,7 +1171,8 @@ export const store = {
     persist();
     return true;
   },
-  async createBranch(b: BranchDetails): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+  // STEP 37f-3d: closed = it was saved closed (an extra branch: it opens once paid)
+  async createBranch(b: BranchDetails): Promise<{ ok: true; id: string; closed: boolean } | { ok: false; error: string }> {
     return branchCall(async () => {
       const { data, error } = await (supabase.rpc as any)("create_branch", {
         p_name: b.name.trim(), p_address: b.address?.trim() || null, p_phone: b.phone?.trim() || null, p_premise_license: b.premiseLicense?.trim() || null,
@@ -1152,7 +1180,7 @@ export const store = {
       });
       if (error) return { ok: false, error: error.message || "The branch was not added" };
       await this.reloadBranches();
-      return { ok: true, id: String(data) };
+      return { ok: true, id: String(data), closed: db.branches.find((x) => x.id === String(data))?.status === "closed" };
     }, "added");
   },
   async updateBranch(id: string, b: BranchDetails): Promise<{ ok: true } | { ok: false; error: string }> {
@@ -1174,10 +1202,12 @@ export const store = {
       return { ok: true };
     }, "saved");
   },
-  async setBranchStatus(id: string, status: "open" | "closed"): Promise<{ ok: true } | { ok: false; error: string }> {
+  // STEP 37f-3d: needsPayment = reopening it makes it an extra branch (database code PGB01): pay first
+  async setBranchStatus(id: string, status: "open" | "closed"): Promise<{ ok: true } | { ok: false; error: string; needsPayment?: boolean }> {
     return branchCall(async () => {
       const { error } = await (supabase.rpc as any)("set_branch_status", { p_branch_id: id, p_status: status });
-      if (error) return { ok: false, error: error.message || (status === "closed" ? "The branch was not closed" : "The branch was not reopened") };
+      if (error) return { ok: false, error: error.message || (status === "closed" ? "The branch was not closed" : "The branch was not reopened"),
+                          ...(error.code === "PGB01" ? { needsPayment: true } : {}) };
       await this.reloadBranches();
       return { ok: true };
     }, status === "closed" ? "closed" : "reopened");
@@ -1188,6 +1218,87 @@ export const store = {
       if (error) return { ok: false, error: error.message || "The staff member's branches were not saved" };
       return { ok: true };
     }, "saved");
+  },
+
+  // STEP 37f-3d: extra branches (database Step 37f-3b, server functions Step 37f-3c)
+  // What one more open branch costs now (the Owner only); null = could not be loaded.
+  async getExtraBranchQuote(): Promise<ExtraBranchQuote | null> {
+    try {
+      const { data, error } = await (supabase.rpc as any)("my_extra_branch_quote");
+      if (error || !data || data.allowed !== true) return null;
+      return {
+        included: Number(data.included), open: Number(data.open), extraNow: Number(data.extra_now) || 0,
+        nextIsExtra: data.next_is_extra === true, sellsExtra: data.sells_extra === true,
+        priceMonthly: data.price_monthly == null ? null : Number(data.price_monthly),
+        amountKobo: data.amount_kobo == null ? null : Number(data.amount_kobo),
+        days: data.days == null ? null : Number(data.days), billingDate: data.billing_date ?? null,
+      };
+    } catch {
+      return null;
+    }
+  },
+  // Starts an extra branch's first payment (create-branch-payment): a saved card is
+  // charged at once; otherwise the answer carries the Paystack popup's details.
+  // expectedKobo = the amount the Owner was shown: never more is charged.
+  async startBranchPayment(branchId: string, expectedKobo: number | null): Promise<BranchPaymentStart> {
+    try {
+      const { data, error } = await supabase.functions.invoke("create-branch-payment", {
+        body: { branch_id: branchId, ...(expectedKobo ? { expected_kobo: expectedKobo } : {}) },
+      });
+      if (error) {
+        let msg = error.message || "The payment could not be started";
+        try { const b = await (error as any).context?.json?.(); if (b?.error) msg = b.error; } catch { /* keep the default */ }
+        if (isNetworkErrorMessage(msg)) {
+          void this.reloadBranches().catch(() => {});
+          return { status: "error", error: "No answer from the server (slow or no connection), so it is not known whether your card was charged. Wait a moment and check the branch before trying again." };
+        }
+        return { status: "error", error: msg };
+      }
+      const d = (data ?? {}) as any;
+      if (d.status === "activated") await this.reloadBranches();
+      return {
+        status: d.status ?? "error", error: d.error,
+        amountKobo: d.amount_kobo == null ? undefined : Number(d.amount_kobo), days: d.days ?? undefined,
+        billingDate: d.billing_date ?? null, checkout: d.checkout,
+      };
+    } catch (e: any) {
+      return { status: "error", error: isNetworkErrorMessage(e?.message)
+        ? "No answer from the server (slow or no connection), so it is not known whether your card was charged. Wait a moment and check the branch before trying again."
+        : (e?.message || "The payment could not be started") };
+    }
+  },
+  // After the Paystack popup: checked with Paystack, recorded, and the branch opened (confirm-branch-payment)
+  async confirmBranchPayment(reference: string, branchId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    try {
+      const { data, error } = await supabase.functions.invoke("confirm-branch-payment", { body: { reference, branch_id: branchId } });
+      if (error) {
+        let msg = error.message || "The payment could not be confirmed";
+        try { const b = await (error as any).context?.json?.(); if (b?.error) msg = b.error; } catch { /* keep the default */ }
+        await this.reloadBranches().catch(() => false);
+        return { ok: false, error: msg };
+      }
+      await this.reloadBranches();
+      return (data as any)?.success ? { ok: true } : { ok: false, error: (data as any)?.error || "The payment could not be confirmed" };
+    } catch (e: any) {
+      await this.reloadBranches().catch(() => false);
+      return { ok: false, error: e?.message || "The payment could not be confirmed" };
+    }
+  },
+  // This month's bill, as the monthly renewal charges it (the Owner only); null = could not be loaded
+  async getBillingSummary(): Promise<BillingSummary | null> {
+    try {
+      const { data, error } = await (supabase.rpc as any)("my_billing_summary");
+      if (error || !data || data.allowed !== true) return null;
+      const n = (v: any) => Number(v) || 0;
+      return {
+        planKobo: n(data.plan_kobo), extraSeats: n(data.extra_seats), seatKobo: n(data.seat_kobo),
+        includedBranches: data.included_branches == null ? 1 : Number(data.included_branches), openBranches: n(data.open_branches),
+        extraBranches: n(data.extra_branches), branchKobo: n(data.branch_kobo), totalKobo: n(data.total_kobo),
+        problem: data.pricing_problem ?? null,
+      };
+    } catch {
+      return null;
+    }
   },
 
   async recordSale(sale: Omit<Sale, "id" | "createdAt" | "syncStatus">): Promise<
@@ -2286,6 +2397,8 @@ function rowToPlan(p: any): PlanConfig {
     canApiAccess: p.can_api_access ?? false,
     canDisposalReport: p.can_disposal_report ?? false,
     maxBranches: typeof p.max_branches === "number" ? p.max_branches : 1, // STEP 37d-4
+    // STEP 37f-3d: extra branches (Step 37f-3b); null or 0 = this plan sells none
+    branchPriceMonthly: p.branch_price_monthly != null && Number(p.branch_price_monthly) > 0 ? Number(p.branch_price_monthly) : null,
   };
 }
 function rowToControlled(r: any): ControlledDispense {
@@ -2819,6 +2932,7 @@ export function usePlan() {
     productLimit: effectivePlan?.maxProducts ?? 50,
     staffLimit:   effectivePlan?.maxStaff   ?? 1,
     branchLimit:  effectivePlan?.maxBranches ?? 1, // STEP 37d-4: open branches allowed (-1 = no limit)
+    branchPrice:  effectivePlan?.branchPriceMonthly ?? null, // STEP 37f-3d: price of each extra open branch a month (null = none sold)
     billingStatus: user?.billingStatus ?? "active",
     gracePeriodStartedAt: user?.gracePeriodStartedAt ?? null,
     cancelAtPeriodEnd: user?.cancelAtPeriodEnd ?? false, // STEP 35e
