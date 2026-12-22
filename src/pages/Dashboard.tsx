@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react"; // STEP 37f-2: + useEffect, useRef
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip as UITooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -104,6 +104,10 @@ function ExpiryBanner({ tiers }: { tiers: BannerTier[] }) {
 // optional cover letter. Near-expiry stock is still sellable and is NOT part
 // of the inventory (it stays in the "Expired & Near Expiry" list above).
 // Only the Owner or a Pharmacist may generate it (also enforced on the server).
+// STEP 37f-2: one inventory per branch (each branch is its own premises): the
+// branch chosen at the top of the screen. With "All branches" chosen the card
+// asks for a branch first. The letterhead and signature lines are that
+// branch's (address, premises licence, Superintendent Pharmacist, PCN Reg No).
 
 type InventoryRow = {
   name: string; generic: string; nafdacNo: string; manufacturer: string;
@@ -115,9 +119,11 @@ type InventoryRow = {
 type DisposalInventory = {
   refNo: string; date: string; asOf: string; guideline: string;
   generatedBy: { email: string; role: string };
+  branch?: { id: string; name: string; isMain: boolean; several: boolean };   // STEP 37f-2
   pharmacy: {
     name: string; address: string; phone: string; email: string;
     premiseLicense: string; pcnLicense: string; ownerName: string;
+    branchName?: string; pharmacistName?: string; pharmacistRegNo?: string;   // STEP 37f-2
   };
   general: InventoryRow[];
   controlled: InventoryRow[];
@@ -146,6 +152,7 @@ function letterheadHtml(inv: DisposalInventory) {
   return `
     <div class="lh">
       <div class="lh-name">${esc(p.name)}</div>
+      ${p.branchName ? `<div style="font-weight:bold">${esc(p.branchName)}</div>` : ""}
       <div>${esc(p.address)}</div>
       <div>${p.phone ? "Tel: " + esc(p.phone) : ""}${p.phone && p.email ? " &nbsp;·&nbsp; " : ""}${p.email ? "Email: " + esc(p.email) : ""}</div>
       <div>Premises Licence No: ${blankLine(p.premiseLicense, "45mm")}</div>
@@ -253,8 +260,8 @@ function inventoryHtml(inv: DisposalInventory) {
     <p>I certify that the products listed above are expired products held by this pharmacy, that they have been
     removed from sale and quarantined, and that the information given is correct to the best of my knowledge.</p>
     <table>
-      <tr><td>Superintendent Pharmacist (name):</td><td>${blankLine("", "70mm")}</td>
-          <td>PCN Reg. No.:</td><td>${blankLine("", "45mm")}</td></tr>
+      <tr><td>Superintendent Pharmacist (name):</td><td>${blankLine(inv.pharmacy.pharmacistName ?? "", "70mm")}</td>
+          <td>PCN Reg. No.:</td><td>${blankLine(inv.pharmacy.pharmacistRegNo ?? "", "45mm")}</td></tr>
       <tr><td>Signature:</td><td>${blankLine("", "70mm")}</td>
           <td>Date:</td><td>${blankLine("", "45mm")}</td></tr>
       <tr><td>Pharmacy stamp:</td><td colspan="3">&nbsp;</td></tr>
@@ -289,7 +296,7 @@ function coverLetterHtml(inv: DisposalInventory) {
   <p>Dear Sir/Madam,</p>
   <p class="subj">APPLICATION FOR THE VERIFICATION AND DESTRUCTION OF EXPIRED PRODUCTS</p>
   <p>We write to apply for the verification and supervised destruction of expired products held at our premises,
-  ${esc(p.name)}${p.address ? ", " + esc(p.address) : ""}${p.premiseLicense ? " (Premises Licence No. " + esc(p.premiseLicense) + ")" : ""},
+  ${esc(p.name)}${p.branchName ? ", " + esc(p.branchName) : ""}${p.address ? ", " + esc(p.address) : ""}${p.premiseLicense ? " (Premises Licence No. " + esc(p.premiseLicense) + ")" : ""},
   in line with the NAFDAC Guidelines for Handling and Disposal of Unwholesome Medicines and NAFDAC Regulated Products (${esc(inv.guideline)}).</p>
   <p>The attached inventory (Ref: ${esc(inv.refNo)}) lists <strong>${count(t.items)}</strong> item(s), a total quantity of
   <strong>${count(t.quantity)}</strong>, with a total market value of <strong>₦${money(t.marketValue)}</strong>.
@@ -302,9 +309,9 @@ function coverLetterHtml(inv: DisposalInventory) {
   <p>We look forward to your response.</p>
   <p>Yours faithfully,</p>
   <p style="margin-top:28px">${blankLine("", "70mm")}<br>
-  Name: ${blankLine(p.ownerName, "70mm")}<br>
-  Designation: Superintendent Pharmacist / Owner<br>
-  PCN Reg. No.: ${blankLine("", "50mm")}<br>
+  Name: ${blankLine(p.pharmacistName ?? p.ownerName, "70mm")}<br>
+  Designation: ${inv.branch?.isMain === false ? "Superintendent Pharmacist" : "Superintendent Pharmacist / Owner"}<br>
+  PCN Reg. No.: ${blankLine(p.pharmacistRegNo ?? "", "50mm")}<br>
   Phone: ${blankLine(p.phone, "50mm")}</p>
   <p style="font-size:9pt">Enclosure: Inventory of Expired Products for Destruction (Ref: ${esc(inv.refNo)})</p>
   </body></html>`;
@@ -319,19 +326,29 @@ function openAndPrint(html: string) {
   setTimeout(() => w.print(), 300);
 }
 
-// STEP 37d-3b: until the inventory is built per branch, it lists the expired
-// stock of ALL branches together; with several branches the card says so and
-// counts the expired products of all branches (what the inventory will list).
-function DisposalReportCard({ expiredCount, canGenerate, allBranches }: { expiredCount: number; canGenerate: boolean; allBranches: boolean }) {
+// STEP 37f-2: one inventory per branch. branch = the branch chosen at the top
+// (null with one open branch: the server takes the only open one);
+// chooseBranch = several open branches and "All branches" chosen, so the card
+// asks for a branch (expiredCount is then all branches together, for the note).
+function DisposalReportCard({ expiredCount, canGenerate, branch, chooseBranch }: {
+  expiredCount: number; canGenerate: boolean; branch: { id: string; name: string } | null; chooseBranch: boolean;
+}) {
   const plan = usePlan();
   const [loading, setLoading] = useState(false);
   const [inv, setInv] = useState<DisposalInventory | null>(null);
+  // STEP 37f-2: an inventory belongs to its branch: changing branch clears it,
+  // and an answer that arrives after the branch was changed is not shown
+  const branchId = branch?.id ?? null;
+  const branchRef = useRef(branchId);
+  useEffect(() => { branchRef.current = branchId; setInv(null); }, [branchId]);
 
   const generate = async () => {
+    if (chooseBranch) return;
+    const asked = branchId;
     setLoading(true);
     try {
-      // The server builds the list from the database; nothing is sent from here.
-      const { data, error } = await supabase.functions.invoke("generate-disposal-report", { body: {} });
+      // The server builds the list from the database; only the branch is sent.
+      const { data, error } = await supabase.functions.invoke("generate-disposal-report", { body: asked ? { branch_id: asked } : {} });
       if (error) {
         // Show the server's own message (e.g. "Only the Owner or a Pharmacist…").
         let msg = error.message;
@@ -339,9 +356,14 @@ function DisposalReportCard({ expiredCount, canGenerate, allBranches }: { expire
         throw new Error(msg);
       }
       if (!data || !Array.isArray(data.general)) throw new Error("Unexpected response from the server.");
+      if (branchRef.current !== asked) return; // the branch was changed meanwhile
+      // never show one branch's list under another branch's name (e.g. a server not yet updated)
+      if (asked && data.branch?.id !== asked) {
+        throw new Error("the server's list is not for this branch. Please try again in a few minutes.");
+      }
       setInv(data as DisposalInventory);
     } catch (e: any) {
-      toast.error("Could not build the inventory: " + e.message);
+      if (branchRef.current === asked) toast.error("Could not build the inventory: " + e.message);
     } finally {
       setLoading(false);
     }
@@ -356,7 +378,7 @@ function DisposalReportCard({ expiredCount, canGenerate, allBranches }: { expire
           <FileText className="h-4 w-4 text-destructive" />
           NAFDAC Disposal Inventory
         </CardTitle>
-        {plan.canDisposalReport && canGenerate && expiredCount > 0 && !inv && (
+        {plan.canDisposalReport && canGenerate && expiredCount > 0 && !inv && !chooseBranch && (   /* STEP 37f-2: + a branch is chosen */
           <button
             onClick={generate}
             disabled={loading}
@@ -368,9 +390,11 @@ function DisposalReportCard({ expiredCount, canGenerate, allBranches }: { expire
         )}
       </CardHeader>
       <CardContent>
-        {/* STEP 37d-3b: until the inventory is built per branch it covers every branch */}
-        {allBranches && plan.canDisposalReport && (
-          <p className="-mt-1 mb-2 text-[11px] text-muted-foreground">Lists the expired stock of all branches together.</p>
+        {/* STEP 37f-2: the branch this inventory is for */}
+        {branch && plan.canDisposalReport && (
+          <p className="-mt-1 mb-2 text-[11px] text-muted-foreground" data-disposal-branch>
+            For <span className="font-medium text-foreground">{branch.name}</span>: its expired stock, with its own address, premises licence and Superintendent Pharmacist.
+          </p>
         )}
         {!plan.canDisposalReport ? (
           <UpgradePrompt
@@ -378,6 +402,20 @@ function DisposalReportCard({ expiredCount, canGenerate, allBranches }: { expire
             requiredPlan="pro"
             description="Builds the inventory of expired stock that NAFDAC asks for when you apply for destruction, with controlled medicines listed separately and a cover letter. Ready to print and sign."
           />
+        ) : chooseBranch && canGenerate ? (   /* STEP 37f-2 (who may not generate it sees the usual message) */
+          <div className="py-4 text-center space-y-1" data-disposal-choose>
+            <p className="text-sm text-muted-foreground">
+              {expiredCount > 0
+                ? `${expiredCount} expired product${expiredCount !== 1 ? "s" : ""} in stock across all branches`
+                : "No expired stock on hand in any branch — nothing to apply for 🎉"}
+            </p>
+            {expiredCount > 0 && (
+              <p className="text-xs text-muted-foreground">
+                Choose a branch at the top of the screen to build its inventory. Each branch applies with its own
+                address, premises licence and Superintendent Pharmacist.
+              </p>
+            )}
+          </div>
         ) : expiredCount === 0 && !inv ? (
           <div className="py-6 text-center text-sm text-muted-foreground">
             No expired stock on hand — nothing to apply for 🎉
@@ -460,7 +498,7 @@ export default function Dashboard() {
   const products = useBranchProducts();
   const sales = useBranchSales();
   const scope = useBranchScope();
-  const allProducts = useStore((s) => s.products); // every branch added up (NAFDAC disposal inventory)
+  const allProducts = useStore((s) => s.products); // every branch added up (the disposal card's count with "All branches" chosen)
   const settings = useStore((s) => s.settings);
   const user = useStore((s) => s.user);
 
@@ -505,7 +543,8 @@ export default function Dashboard() {
 
   const expiredItems = onHand.filter((p) => daysUntil(p.expiry) < 0);
   const expiredCount = expiredItems.length;
-  // STEP 37d-3b: the same rule over all branches together, for the disposal inventory card
+  // STEP 37d-3b: the same rule over all branches together; STEP 37f-2: shown on the
+  // disposal inventory card only while "All branches" is chosen
   const expiredAllBranches = scope.multi
     ? allProducts.filter((p) => p.quantity > 0 && Number.isFinite(daysUntil(p.expiry)) && daysUntil(p.expiry) < 0).length
     : expiredCount;
@@ -735,9 +774,10 @@ export default function Dashboard() {
 
           {/* STEP 17: the inventory lists EXPIRED stock only (built on the server). */}
           <DisposalReportCard
-            expiredCount={expiredAllBranches /* STEP 37d-3b: the inventory covers all branches */}
+            expiredCount={scope.multi && !scope.current ? expiredAllBranches : expiredCount /* STEP 37f-2: the chosen branch's */}
             canGenerate={user?.memberRole === "Owner" || user?.memberRole === "Pharmacist"}
-            allBranches={scope.multi}
+            branch={scope.multi && scope.current ? { id: scope.current.id, name: scope.current.name } : null /* STEP 37f-2 */}
+            chooseBranch={scope.multi && !scope.current /* STEP 37f-2 */}
           />
         </div>
 
