@@ -12,6 +12,13 @@
 // Everything is checked again by the database (Step 36k): Owner only, the
 // plan must include the API, PharmaGuard NG must have switched the API on,
 // at most 5 active keys, at most 10 new keys a day.
+// STEP 37f-1c: which branch each key works for. For now every key works for
+// the Main branch (a key with no branch set = the Main branch): what it sends
+// is recorded there, the stock it reads and changes is the Main branch's, and
+// a pharmacist's PIN sent with it must be the Owner's or that of a pharmacist
+// who works in the Main branch (database, Step 37f-1a). Shown when the
+// pharmacy has, or had, more than one branch (or a key is set to another
+// branch); with one branch nothing changes on this page.
 // =====================================================================
 import { useCallback, useEffect, useState, type MouseEvent } from "react";
 import { Card, CardContent } from "@/components/ui/card";
@@ -25,7 +32,7 @@ import { toast } from "sonner";
 import { format } from "date-fns";
 import { KeyRound, Plus, Copy, Check, AlertTriangle, RefreshCw } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
-import { explainLoadError } from "@/lib/store";
+import { explainLoadError, useStore } from "@/lib/store";   // STEP 37f-1c: + useStore
 import { ALL_SCOPES, SCOPE_INFO, type ApiScope } from "@/lib/apiKeyUtils";
 
 type KeyRow = {
@@ -38,6 +45,8 @@ type KeyRow = {
   last_used_at: string | null;
   revoked_at: string | null;
   made_by_you: boolean;
+  branch?: string | null;       // STEP 37f-1c: the branch the key works for (Step 37f-1a)
+  branch_is_main?: boolean;     // STEP 37f-1c
 };
 type MyApiKeys = {
   allowed: boolean;
@@ -61,6 +70,11 @@ const when = (iso: string | null | undefined, pattern: string) => {
   return Number.isNaN(d.getTime()) ? "" : format(d, pattern);
 };
 const scopeLabel = (s: string) => SCOPE_INFO[s as ApiScope]?.label ?? s;
+// STEP 37f-1c: "Main branch", or the Main branch's own name with "(Main branch)"
+const mainBranchName = (name?: string | null) =>
+  !name ? "Main branch" : /\bmain\b/i.test(name) ? name : `${name} (Main branch)`;
+const worksIn = (k: KeyRow) =>
+  k.branch_is_main === false && k.branch ? k.branch : mainBranchName(k.branch);
 
 export function ApiKeysTab() {
   const [data, setData] = useState<MyApiKeys | null>(null);
@@ -79,6 +93,9 @@ export function ApiKeysTab() {
   // revoke
   const [revokeTarget, setRevokeTarget] = useState<KeyRow | null>(null);
   const [revoking, setRevoking] = useState(false);
+  // STEP 37f-1c: the pharmacy has, or had, more than one branch
+  const severalBranches = useStore((s) => s.branches.length > 1);
+  const mainName = useStore((s) => s.branches.find((b) => b.isMain)?.name);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -189,6 +206,8 @@ export function ApiKeysTab() {
 
   const keys = data.keys ?? [];
   const quota = data.monthly_quota;
+  const otherBranchKey = keys.some((k) => k.branch_is_main === false);   // STEP 37f-1c: a key set to another branch
+  const showBranch = severalBranches || otherBranchKey;                   // STEP 37f-1c
   return (
     <div className="space-y-4">
       <Card className="shadow-card">
@@ -200,6 +219,20 @@ export function ApiKeysTab() {
                 A key lets your pharmacy's own system (for example your till or pharmacy software) connect to PharmaGuard NG.
                 Give each system its own key, so you can revoke one without stopping the others. Treat a key like a password.
               </p>
+              {showBranch && (   /* STEP 37f-1c */
+                <p className="mt-1 max-w-2xl text-xs text-muted-foreground" data-branch-note>
+                  {otherBranchKey ? (
+                    <>Each key works for the branch shown under its name: sales and Poisons Register entries sent with it are
+                      recorded there, and the stock it reads and changes is that branch's. A pharmacist's PIN sent with a key must be
+                      yours or that of a pharmacist who works in that branch. New keys work for
+                      your <span className="font-medium text-foreground">{mainBranchName(mainName)}</span>.</>
+                  ) : (
+                    <>Every key works for your <span className="font-medium text-foreground">{mainBranchName(mainName)}</span>: sales and
+                      Poisons Register entries sent with it are recorded there, and the stock it reads and changes is that branch's.
+                      A pharmacist's PIN sent with a key must be yours or that of a pharmacist who works in the Main branch.</>
+                  )}
+                </p>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <Button size="sm" variant="ghost" onClick={() => { void load(); }} disabled={loading}>
@@ -251,6 +284,7 @@ export function ApiKeysTab() {
                       <td className="px-4 py-3">
                         <div className="font-medium">{k.name}</div>
                         {k.made_by_you && <div className="text-xs text-muted-foreground">Created by you</div>}
+                        {showBranch && <div className="text-xs text-muted-foreground" data-works-in>Works in: {worksIn(k)}</div>}   {/* STEP 37f-1c */}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 font-mono text-xs" title="Only the start of the key is kept for you to tell keys apart">{k.key_start}…</td>
                       <td className="px-4 py-3 text-xs"><div className="min-w-[12rem] max-w-[22rem]">{k.scopes.map(scopeLabel).join(", ")}</div></td>
@@ -302,6 +336,11 @@ export function ApiKeysTab() {
                 })}
               </div>
             </div>
+            {showBranch && (   /* STEP 37f-1c */
+              <p className="text-xs text-muted-foreground" data-create-branch>
+                The key will work for your {mainBranchName(mainName)}.
+              </p>
+            )}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCreateOpen(false)} disabled={creating}>Cancel</Button>
