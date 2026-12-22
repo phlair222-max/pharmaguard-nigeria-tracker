@@ -8,7 +8,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { store, useStore, usePlan, GRACE_PERIOD_DAYS, explainLoadError, useBranch, type Branch, type BranchDetails } from "@/lib/store"; // STEP 35c: one grace-period length; STEP 36j: explainLoadError; STEP 37d-4: + branches
+import { store, useStore, usePlan, GRACE_PERIOD_DAYS, explainLoadError, useBranch, type Branch, type BranchDetails, type ExtraBranchQuote, type BillingSummary } from "@/lib/store"; // STEP 35c: one grace-period length; STEP 36j: explainLoadError; STEP 37d-4: + branches; STEP 37f-3d: + extra branches, bill
 import { toast } from "sonner";
 import { Building2, Upload, ImageIcon, User, Shield, FileCheck2, KeyRound, LogOut, CheckCircle2, XCircle, Eye, EyeOff, Users, Mail, Trash2, ToggleLeft, ToggleRight, CreditCard, AlertTriangle, Zap, Check, Store, Plus, Pencil, MapPin, Phone, RotateCcw, Ban } from "lucide-react"; // STEP 37d-4: + Store, Plus, Pencil, MapPin, Phone, RotateCcw, Ban
 import { supabase } from "@/integrations/supabase/client";
@@ -564,6 +564,8 @@ const cardName = (c: SavedCard) => {
   const brand = c.brand ? c.brand.charAt(0).toUpperCase() + c.brand.slice(1) : "Card";
   return c.last4 ? `${brand} ending ${c.last4}` : "your saved card";
 };
+// STEP 37f-3d: an amount in kobo as naira, e.g. 183400 -> ₦1,834
+const naira = (kobo: number) => "₦" + (kobo / 100).toLocaleString("en-NG", { maximumFractionDigits: 2 });
 
 // ── Plan & Billing Tab ─────────────────────────────────────────────────────────
 function BillingTab({ organizationName }: { organizationName: string }) {
@@ -590,6 +592,9 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   // STEP 36j: true while "Pay now and save my card" is in progress (read by the
   // Paystack popup's callbacks, so a ref rather than state)
   const payingEarlyRef = useRef(false);
+  // STEP 37f-3d: this month's bill, as the monthly renewal charges it (plan +
+  // extra staff seats + extra branches); null = not loaded (then not shown)
+  const [bill, setBill] = useState<BillingSummary | null>(null);
 
   usePaystack();
 
@@ -606,6 +611,14 @@ function BillingTab({ organizationName }: { organizationName: string }) {
   }, []);
   // again when the paid-until date changes (a payment went through)
   useEffect(() => { void loadSavedCard(); }, [loadSavedCard, user?.subscriptionExpiresAt]);
+  // STEP 37f-3d: the bill again when the plan or the paid-until date changes, or a branch opens or closes
+  const openBranchCount = useStore((s) => s.branches.filter((x) => x.status === "open").length);
+  useEffect(() => {
+    let live = true;
+    if (currentTier === "free") { setBill(null); return; }
+    void store.getBillingSummary().then((b) => { if (live) setBill(b); });
+    return () => { live = false; };
+  }, [currentTier, user?.subscriptionExpiresAt, openBranchCount]);
 
   useEffect(() => {
     (supabase.from as any)("plan_config")
@@ -838,7 +851,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
               {graceDaysLeft !== null && graceDaysLeft > 0
                 ? `Your plan will be downgraded to Free in ${graceDaysLeft} day${graceDaysLeft !== 1 ? "s" : ""} unless payment succeeds.`
                 : "Your plan may be downgraded to Free very soon unless payment succeeds."}
-              {" "}Retry charges your saved card for this month's bill (plan + any extra staff seats), or pay with another card.
+              {" "}Retry charges your saved card for this month's bill (plan + any extra staff seats and extra branches), or pay with another card.
             </p>
           </div>
           {(paidTier === "basic" || paidTier === "pro" || paidTier === "api_only") && ( /* STEP 36f: + api_only */
@@ -881,6 +894,23 @@ function BillingTab({ organizationName }: { organizationName: string }) {
               {cancelled && !inGrace ? ". Nothing more will be charged; after that date your pharmacy moves to the Free plan." : ""}
             </p>
           )}
+          {/* STEP 37f-3d: the monthly bill, line by line (only a plan that renews: it has a paid-until date) */}
+          {bill && paidUntil && currentTier !== "free" && (
+            <div className="mt-2 max-w-md space-y-0.5 rounded-md border p-3 text-xs text-muted-foreground" data-monthly-bill>
+              <div className="mb-1 font-medium text-foreground">Monthly bill</div>
+              <div className="flex justify-between gap-3"><span>{currentPlanRow?.display_name ?? TIER_LABEL[currentTier] ?? currentTier} plan</span><span>{naira(bill.planKobo)}</span></div>
+              {bill.extraSeats > 0 && (
+                <div className="flex justify-between gap-3"><span>{bill.extraSeats} extra staff seat{bill.extraSeats === 1 ? "" : "s"} × {naira(bill.seatKobo)}</span><span>{naira(bill.extraSeats * bill.seatKobo)}</span></div>
+              )}
+              {bill.extraBranches > 0 && (
+                <div className="flex justify-between gap-3">
+                  <span>{bill.extraBranches} extra branch{bill.extraBranches === 1 ? "" : "es"}{bill.branchKobo > 0 ? ` × ${naira(bill.branchKobo)}` : ""} ({bill.openBranches} open, {bill.includedBranches} included)</span>
+                  <span>{bill.branchKobo > 0 ? naira(bill.extraBranches * bill.branchKobo) : "not charged"}</span>
+                </div>
+              )}
+              <div className="mt-1 flex justify-between gap-3 border-t pt-1 font-medium text-foreground"><span>Each month</span><span>{naira(bill.totalKobo)}</span></div>
+            </div>
+          )}
           {/* STEP 36j: which card the renewal is charged to */}
           {showCardOnFile && savedCard && (
             <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -898,7 +928,7 @@ function BillingTab({ organizationName }: { organizationName: string }) {
                 <p className="font-medium">No card saved for renewals</p>
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   {`Your ${paidLabel} plan is paid until ${paidUntilText}. With no card saved it cannot renew by itself: on that date your pharmacy goes into a ${GRACE_PERIOD_DAYS}-day grace period, then moves to the Free plan${isApiClient ? " and the API switches off" : ""}. `}
-                  {`Pay now to save your card: you pay this month's bill (plan + any extra staff seats), and 30 days are added to ${paidUntilText}, so you keep the days you already have.`}
+                  {`Pay now to save your card: you pay this month's bill (plan + any extra staff seats and extra branches), and 30 days are added to ${paidUntilText}, so you keep the days you already have.`}
                 </p>
               </div>
               <Button size="sm" className="shrink-0 gap-2" onClick={payNowAndSaveCard} disabled={upgradingTier !== null}>
@@ -1598,6 +1628,11 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
   const openCount = b.branches.filter((x) => x.status === "open").length;
   const atLimit = limit !== -1 && openCount >= limit;
   const overLimit = limit !== -1 && openCount > limit; // e.g. after moving to a smaller plan
+  // STEP 37f-3d: a plan that sells extra branches (Plan Config price, Step 37f-3b):
+  // beyond its branches, a branch is saved closed and opens once paid
+  const price = plan.branchPrice;
+  const sellsExtra = price != null && limit !== -1;
+  const extraOpen = limit === -1 ? 0 : Math.max(0, openCount - limit);
   const [editing, setEditing] = useState<{ id: string | null; isMain: boolean; form: BranchDetails } | null>(null);
   const [saving, setSaving] = useState(false);
   const [closing, setClosing] = useState<Branch | null>(null);
@@ -1607,6 +1642,30 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
   // without an open branch when one closes); null = could not be loaded
   const [staff, setStaff] = useState<BranchStaff[] | null>([]);
   const [links, setLinks] = useState<{ membership_id: string; branch_id: string }[]>([]);
+  // STEP 37f-3d: extra branches — what one more costs now, the saved card, the
+  // "Pay and open" confirmation, and the branch being paid for
+  const [quote, setQuote] = useState<ExtraBranchQuote | null>(null);
+  const [card, setCard] = useState<SavedCard | null>(null);
+  const [confirmPay, setConfirmPay] = useState<{ br: { id: string; name: string }; quote: ExtraBranchQuote | null; loading: boolean } | null>(null);
+  const [payingId, setPayingId] = useState<string | null>(null);
+  usePaystack();
+  useEffect(() => {
+    let live = true;
+    if (!sellsExtra) { setQuote(null); return; }
+    void store.getExtraBranchQuote().then((q) => { if (live) setQuote(q); });
+    return () => { live = false; };
+  }, [sellsExtra, b.branches]);
+  useEffect(() => {
+    let live = true;
+    if (!sellsExtra) return;
+    void (async () => {
+      try {
+        const { data, error } = await (supabase.rpc as any)("my_saved_card");
+        if (live) setCard(error || !data ? null : (data as SavedCard));
+      } catch { if (live) setCard(null); }
+    })();
+    return () => { live = false; };
+  }, [sellsExtra]);
 
   const loadStaff = useCallback(async () => {
     if (!organizationId) return;
@@ -1643,10 +1702,22 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
     if (!f.name.trim()) { toast.error("Give the branch a name"); return; }
     setSaving(true);
     try {
-      const r = editing.id ? await store.updateBranch(editing.id, f) : await store.createBranch(f);
-      if (r.ok === false) { toast.error(r.error, { duration: 10000 }); return; }
-      toast.success(editing.id ? `${f.name.trim()}: details saved` : `${f.name.trim()} added. Choose its staff in the Team tab.`, { duration: 8000 });
+      if (editing.id) {
+        const r = await store.updateBranch(editing.id, f);
+        if (r.ok === false) { toast.error(r.error, { duration: 10000 }); return; }
+      } else {
+        const r = await store.createBranch(f);
+        if (r.ok === false) { toast.error(r.error, { duration: 10000 }); return; }
+        // STEP 37f-3d: an extra branch is saved closed: pay to open it
+        if (r.closed) {
+          setEditing(null);
+          toast.success(`${f.name.trim()} is saved (closed). Pay to open it.`, { duration: 8000 });
+          void openPay({ id: r.id, name: f.name.trim() });
+          return;
+        }
+      }
       setEditing(null);
+      toast.success(editing.id ? `${f.name.trim()}: details saved` : `${f.name.trim()} added. Choose its staff in the Team tab.`, { duration: 8000 });
     } finally {
       setSaving(false);
     }
@@ -1657,7 +1728,12 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
     setBusyId(br.id);
     try {
       const r = await store.setBranchStatus(br.id, status);
-      if (r.ok === false) { toast.error(r.error, { duration: 10000 }); return; }
+      if (r.ok === false) {
+        // STEP 37f-3d: reopening it makes it an extra branch: pay first
+        if (status === "open" && r.needsPayment) { void openPay(br); return; }
+        toast.error(r.error, { duration: 10000 });
+        return;
+      }
       toast.success(status === "closed"
         ? `${br.name} closed. Its records and stock are kept; you can reopen it at any time.`
         : `${br.name} reopened. Its staff can use it again.`, { duration: 8000 });
@@ -1665,6 +1741,76 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
       setBusyId(null);
       setClosing(null);
     }
+  };
+
+  // STEP 37f-3d: "Pay and open" an extra branch. The amount is asked for again
+  // (it is the days until the next billing date), shown, and only that amount
+  // may be charged (create-branch-payment refuses more).
+  const openPay = async (br: { id: string; name: string }) => {
+    setConfirmPay({ br, quote: null, loading: true });
+    const q = await store.getExtraBranchQuote();
+    setConfirmPay((p) => (p && p.br.id === br.id ? { br, quote: q, loading: false } : p));
+  };
+  const payNow = async () => {
+    const c = confirmPay;
+    if (!c || !c.quote || payingId) return;
+    const { br, quote: q } = c;
+    if (!q.nextIsExtra) { // within the plan's branches now: reopen it for free
+      setConfirmPay(null);
+      await setStatus(br as Branch, "open");
+      return;
+    }
+    setPayingId(br.id);
+    const r = await store.startBranchPayment(br.id, q.amountKobo);
+    if (r.status === "activated") {
+      toast.success(`${br.name} is open. ${naira(r.amountKobo ?? q.amountKobo ?? 0)} was charged to ${card?.has_card ? cardName(card) : "your saved card"}; from now on ₦${(price ?? 0).toLocaleString()} a month is added to your monthly bill while it is open.`, { duration: 10000 });
+      setConfirmPay(null); setPayingId(null);
+      return;
+    }
+    if (r.status === "no_payment_needed") {
+      setConfirmPay(null); setPayingId(null);
+      await setStatus(br as Branch, "open");
+      return;
+    }
+    if (r.status === "amount_changed" && r.amountKobo) {
+      setConfirmPay({ br, quote: { ...q, amountKobo: r.amountKobo, days: r.days ?? q.days, billingDate: r.billingDate ?? q.billingDate }, loading: false });
+      toast.info(`The amount is now ${naira(r.amountKobo)}. Check it and confirm again.`, { duration: 8000 });
+      setPayingId(null);
+      return;
+    }
+    if ((r.status === "pending_payment" || r.status === "charge_failed") && r.checkout) {
+      if (r.status === "charge_failed") toast.error(`Your saved card was not charged${r.error ? `: ${r.error}` : ""}. Pay with a card instead.`, { duration: 10000 });
+      setConfirmPay(null); // the Paystack window opens on its own
+      openBranchPopup(br, r.checkout);
+      return;
+    }
+    toast.error(r.error || "The payment could not be started", { duration: 10000 });
+    setConfirmPay(null); // the server's answer is final: close the box (the branch stays closed)
+    setPayingId(null);
+  };
+  const openBranchPopup = (br: { id: string; name: string }, checkout: { amount: number; metadata: Record<string, unknown> }) => {
+    const PaystackPop = (window as any).PaystackPop;
+    if (!PaystackPop) { toast.error("Payment system not ready — refresh and try again"); setPayingId(null); return; }
+    const handler = PaystackPop.setup({
+      key: import.meta.env.VITE_PAYSTACK_PUBLIC_KEY,
+      email: user?.username ?? "",
+      amount: checkout.amount,
+      metadata: checkout.metadata,
+      callback: (response: any) => {
+        toast.info(`Payment received — opening ${br.name}…`);
+        void (async () => {
+          const c = await store.confirmBranchPayment(response.reference, br.id);
+          if (c.ok === false) toast.error(`${c.error} (payment reference ${response.reference})`, { duration: 15000 });
+          else toast.success(`${br.name} is open. From now on ₦${(price ?? 0).toLocaleString()} a month is added to your monthly bill while it is open.`, { duration: 10000 });
+          setPayingId(null);
+        })();
+      },
+      onClose: () => {
+        toast.info(`Payment cancelled — nothing was charged and ${br.name} stays closed.`);
+        setPayingId(null);
+      },
+    });
+    handler.openIframe();
   };
 
   const reload = async () => {
@@ -1686,8 +1832,12 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
   }
 
   const isApiClient = user?.isApiClient === true;
+  const priceText = price != null ? `₦${price.toLocaleString()} a month` : ""; // STEP 37f-3d
   const limitText = limit === -1
     ? "Your plan has no limit on branches."
+    : sellsExtra // STEP 37f-3d
+    ? (limit <= 1 ? "Your plan includes one branch: the Main branch." : `Your plan includes ${limit} open branches: the Main branch and ${limit - 1} more.`)
+      + ` ${openCount} open now${extraOpen > 0 ? ` (${extraOpen} extra)` : ""}. Each extra branch is ${priceText}.`
     : limit <= 1
     ? (isApiClient ? "Your plan has one branch: the Main branch." : "Your plan has one branch: the Main branch. More branches come with the Pro plan.")
     : `Your plan allows ${limit} open branches: the Main branch and ${limit - 1} more. ${openCount} open now.`;
@@ -1705,20 +1855,30 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
               <p className="mt-1 text-xs text-muted-foreground">{limitText}</p>
             </div>
             <div className="flex shrink-0 flex-wrap gap-2">
-              {limit !== -1 && limit <= 1 && !isApiClient && (
+              {limit !== -1 && limit <= 1 && !isApiClient && !sellsExtra && (
                 <Button size="sm" variant="outline" onClick={onSeePlans}><Zap className="mr-1.5 h-4 w-4" />See plans</Button>
               )}
-              {(limit === -1 || limit > 1) && (
-                <Button size="sm" onClick={() => openForm(null)} disabled={atLimit} title={atLimit ? "Your plan's branches are all open" : undefined}>
-                  <Plus className="mr-1.5 h-4 w-4" />Add branch
+              {(limit === -1 || limit > 1 || sellsExtra) && ( /* STEP 37f-3d: + a plan that sells extra branches */
+                <Button size="sm" onClick={() => openForm(null)} disabled={atLimit && !sellsExtra} title={atLimit && !sellsExtra ? "Your plan's branches are all open" : undefined}>
+                  <Plus className="mr-1.5 h-4 w-4" />{atLimit && sellsExtra ? "Add extra branch" : "Add branch"}
                 </Button>
               )}
             </div>
           </div>
-          {atLimit && limit > 1 && !overLimit && (
+          {atLimit && !overLimit && sellsExtra && ( /* STEP 37f-3d */
+            <p className="text-xs text-muted-foreground" data-extra-note>
+              All {limit} branch{limit === 1 ? "" : "es"} your plan includes {limit === 1 ? "is" : "are"} open. Another branch is an extra one ({priceText}): you pay for the days until your next billing date when you open it, then it is added to your monthly bill.
+            </p>
+          )}
+          {atLimit && limit > 1 && !overLimit && !sellsExtra && (
             <p className="text-xs text-muted-foreground">All {limit} branches your plan allows are open. To add another, close one first, or contact PharmaGuard NG for more.</p>
           )}
-          {overLimit && (
+          {overLimit && sellsExtra && ( /* STEP 37f-3d: extra branches are paid for, not a problem */
+            <p className="text-xs text-muted-foreground" data-extra-note>
+              {extraOpen} extra branch{extraOpen === 1 ? " is" : "es are"} open: ₦{((price ?? 0) * extraOpen).toLocaleString()} a month is added to your monthly bill. Closing a branch stops its charge from the next renewal.
+            </p>
+          )}
+          {overLimit && !sellsExtra && (
             <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
               <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0 text-amber-500" />
               <span>Your plan allows {limit} open branch{limit === 1 ? "" : "es"}, and {openCount} are open. Close the branch{openCount - limit === 1 ? "" : "es"} you no longer use. New branches cannot be added or reopened until then.</span>
@@ -1773,7 +1933,11 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
                 <div className="flex flex-wrap gap-2 pt-1">
                   <Button size="sm" variant="outline" onClick={() => openForm(br)}><Pencil className="mr-1.5 h-3.5 w-3.5" />Edit details</Button>
                   {!br.isMain && (closed
-                    ? <Button size="sm" variant="outline" onClick={() => setStatus(br, "open")} disabled={busyId === br.id || atLimit}
+                    ? atLimit && sellsExtra /* STEP 37f-3d: an extra branch opens once paid */
+                      ? <Button size="sm" onClick={() => openPay(br)} disabled={payingId === br.id || !!confirmPay}>
+                          <CreditCard className="mr-1.5 h-3.5 w-3.5" />{payingId === br.id ? "Paying…" : `Pay and open${quote?.amountKobo ? ` (${naira(quote.amountKobo)})` : ""}`}
+                        </Button>
+                      : <Button size="sm" variant="outline" onClick={() => setStatus(br, "open")} disabled={busyId === br.id || atLimit}
                         title={atLimit ? "Your plan's branches are all open: close another first" : undefined}>
                         <RotateCcw className="mr-1.5 h-3.5 w-3.5" />{busyId === br.id ? "Reopening…" : "Reopen"}
                       </Button>
@@ -1817,6 +1981,17 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
                   <Input value={editing.form.pharmacistRegNo} maxLength={40}
                     onChange={(e) => setEditing({ ...editing, form: { ...editing.form, pharmacistRegNo: e.target.value } })} /></div>
               </div>
+              {/* STEP 37f-3d: a new branch beyond the plan is an extra one */}
+              {!editing.id && atLimit && sellsExtra && (
+                <div className="flex items-start gap-2 rounded-md border border-primary/30 bg-primary/5 p-3 text-xs" data-extra-form>
+                  <CreditCard className="mt-px h-3.5 w-3.5 shrink-0 text-primary" />
+                  <span>
+                    This will be an extra branch: {priceText}. It is saved closed; then you pay
+                    {quote?.amountKobo ? ` ${naira(quote.amountKobo)} for ${quote.days} day${quote.days === 1 ? "" : "s"}` : " for the days until your next billing date"} to open it,
+                    and after that {priceText} is added to your monthly bill while it is open.
+                  </span>
+                </div>
+              )}
               <p className="text-xs text-muted-foreground">
                 {editing.isMain
                   ? "These are also your pharmacy's address, phone, licence and Pharmacist-in-Charge (Pharmacy Details): changing them here changes them there too."
@@ -1829,11 +2004,48 @@ function BranchesTab({ onSeePlans, onGoToTeam }: { onSeePlans: () => void; onGoT
           <DialogFooter className="gap-2">
             <Button variant="outline" onClick={() => setEditing(null)} disabled={saving}>Cancel</Button>
             <Button onClick={save} disabled={saving || !editing?.form.name.trim()}>
-              {saving ? "Saving…" : editing?.id ? "Save changes" : "Add branch"}
+              {saving ? "Saving…" : editing?.id ? "Save changes" : atLimit && sellsExtra ? "Add and pay" : "Add branch" /* STEP 37f-3d */}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* STEP 37f-3d: confirm the payment for an extra branch (the amount, what follows, the card) */}
+      <AlertDialog open={!!confirmPay} onOpenChange={(o) => { if (!o && !payingId) setConfirmPay(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {confirmPay?.quote && !confirmPay.quote.nextIsExtra ? `Reopen ${confirmPay.br.name}?` : `Open ${confirmPay?.br.name} as an extra branch?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2 text-sm text-muted-foreground" data-pay-dialog>
+                {confirmPay?.loading ? <p>Working out the amount…</p>
+                  : !confirmPay?.quote || (confirmPay.quote.nextIsExtra && (!confirmPay.quote.sellsExtra || !confirmPay.quote.amountKobo))
+                  ? <p>The amount could not be worked out. Close this and try again.</p>
+                  : !confirmPay.quote.nextIsExtra
+                  ? <p>It is within your plan's branches now, so reopening it costs nothing.</p>
+                  : <>
+                      <p>Your plan includes {confirmPay.quote.included} open branch{confirmPay.quote.included === 1 ? "" : "es"}, and {confirmPay.quote.open} {confirmPay.quote.open === 1 ? "is" : "are"} open. {confirmPay.br.name} would be an extra one: <span className="font-medium text-foreground">₦{(confirmPay.quote.priceMonthly ?? 0).toLocaleString()} a month</span>.</p>
+                      <p>
+                        Today: <span className="font-medium text-foreground">{naira(confirmPay.quote.amountKobo!)}</span> for {confirmPay.quote.days} day{confirmPay.quote.days === 1 ? "" : "s"}
+                        {confirmPay.quote.billingDate && new Date(confirmPay.quote.billingDate).getTime() > Date.now()
+                          ? `, until your next billing date (${format(new Date(confirmPay.quote.billingDate), "dd MMM yyyy")})` : ""}.
+                        {" "}After that, ₦{(confirmPay.quote.priceMonthly ?? 0).toLocaleString()} is added to your monthly bill while it is open. Closing it stops the charge from the next renewal.
+                      </p>
+                      <p>{card?.has_card ? `Your saved card (${cardName(card)}) is charged now.` : "You pay by card in the Paystack window."}</p>
+                    </>}
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={!!payingId}>Not now</AlertDialogCancel>
+            <AlertDialogAction disabled={!!payingId || !confirmPay?.quote || confirmPay.loading || (confirmPay.quote.nextIsExtra && (!confirmPay.quote.sellsExtra || !confirmPay.quote.amountKobo))}
+              onClick={(e: React.MouseEvent) => { e.preventDefault(); void payNow(); }}>
+              {payingId ? "Paying…" : confirmPay?.quote && !confirmPay.quote.nextIsExtra ? "Reopen" : confirmPay?.quote?.amountKobo ? `Pay ${naira(confirmPay.quote.amountKobo)} and open` : "Pay and open"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* confirm before closing a branch */}
       <AlertDialog open={!!closing} onOpenChange={(o) => { if (!o && !busyId) setClosing(null); }}>
