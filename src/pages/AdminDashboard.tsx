@@ -129,6 +129,9 @@ type PlanRow = {
   // Disposal Report setting could not be seen or changed here (Basic had
   // it switched on unnoticed — fixed in Step 15a).
   can_disposal_report: boolean;
+  // STEP 37f-3d: branches (Step 37d-4) and extra branches (Step 37f-3b)
+  max_branches: number;                  // open branches included, the Main branch included (-1 = no limit)
+  branch_price_monthly: number | null;   // ₦ a month for each open branch beyond max_branches (null = none sold)
 };
 
 // ── View As snapshot shape ─────────────────────────────────────────────────
@@ -816,6 +819,16 @@ function PlanConfigTab() {
   };
 
   const save = async (plan: PlanRow) => {
+    // STEP 37f-3d: the same rules as the database (it refuses anything else)
+    const maxBranches = Number(plan.max_branches);
+    if (!Number.isInteger(maxBranches) || (maxBranches !== -1 && maxBranches < 1)) {
+      toast.error("Included Branches must be 1 or more (the Main branch counts), or -1 for no limit");
+      return;
+    }
+    if (plan.branch_price_monthly != null && !(Number(plan.branch_price_monthly) >= 0)) {
+      toast.error("The extra branch price cannot be below 0");
+      return;
+    }
     setSaving(plan.tier);
     const { error } = await (supabase.from as any)("plan_config")
       .update({
@@ -831,6 +844,9 @@ function PlanConfigTab() {
         can_suppliers: plan.can_suppliers,
         can_audit_trail: plan.can_audit_trail,
         can_disposal_report: plan.can_disposal_report,
+        max_branches: maxBranches,                                                                    // STEP 37f-3d
+        branch_price_monthly: plan.branch_price_monthly != null && Number(plan.branch_price_monthly) > 0
+          ? Number(plan.branch_price_monthly) : null,                                                  // STEP 37f-3d: 0 = none sold
         updated_at: new Date().toISOString(),
       })
       .eq("tier", plan.tier);
@@ -927,6 +943,40 @@ function PlanConfigTab() {
                   Charged per staff member beyond "Included Staff" above. Leave blank to block adding extra seats on this tier until priced.
                 </p>
               </div>
+
+              {/* STEP 37f-3d: branches included, and the price of each extra open branch */}
+              <div className="grid grid-cols-2 items-end gap-2">
+                <div>
+                  <Label className="text-xs">Included Branches</Label>
+                  <Input
+                    type="number"
+                    value={plan.max_branches ?? 1}
+                    min={-1}
+                    onChange={(e) => update(plan.tier, "max_branches", e.target.value === "" ? 1 : Number(e.target.value))}
+                    className="mt-1"
+                    placeholder="-1=∞"
+                    aria-label={`Included Branches for ${plan.display_name}`}
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs">Extra Branch Price (₦/month)</Label>
+                  <Input
+                    type="number"
+                    value={plan.branch_price_monthly ?? ""}
+                    min={0}
+                    onChange={(e) => update(plan.tier, "branch_price_monthly", e.target.value ? Number(e.target.value) : null)}
+                    className="mt-1"
+                    placeholder="Not sold"
+                    aria-label={`Extra Branch Price for ${plan.display_name}`}
+                  />
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground -mt-2">
+                Open branches beyond "Included Branches" (the Main branch counts) cost this much each a month, with the plan.
+                The first payment covers the days until the pharmacy's next billing date. Leave the price blank and the plan
+                sells no extra branches: a pharmacy moved to it has its extra branches closed (newest first, records kept),
+                and any already open on it are not charged.
+              </p>
 
               <div className="space-y-2 pt-1">
                 <Label className="text-xs text-muted-foreground uppercase tracking-wide">Features</Label>
